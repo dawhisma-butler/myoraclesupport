@@ -1,6 +1,7 @@
 """Configuration, inventory schema and secrets loading."""
 from __future__ import annotations
 
+import re
 import stat
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -65,16 +66,23 @@ class NotifyConfig:
 class Target:
     """One server that receives patch files (`opatchbot distribute`)."""
     host: str
-    dest: str                      # base folder on the server, e.g. /opt/data/patch
+    dest: str                      # base folder on the server: /opt/data/patch (linux) or E:/patch (windows)
     items: list[str]               # inventory item names or patterns, e.g. [db19-*]
-    os: str = "linux"
+    os: str = "linux"              # linux (rsync over ssh) or windows (scp to Windows OpenSSH, certutil check)
     user: str | None = None        # defaults to distribute.user
     local: bool = False            # the staging server itself: copy (hardlink) locally, no ssh
 
     def __post_init__(self) -> None:
-        if self.os != "linux":
-            raise ValueError(f"{self.host}: os {self.os!r} is not supported yet (linux only)")
-        if not self.dest.startswith("/"):
+        self.os = str(self.os).lower()
+        if self.os not in ("linux", "windows"):
+            raise ValueError(f"{self.host}: os must be linux or windows, got {self.os!r}")
+        if self.os == "windows":
+            self.dest = self.dest.replace("\\", "/").rstrip("/")
+            if not re.fullmatch(r"[A-Za-z]:(/[A-Za-z0-9._-]+)+", self.dest):
+                raise ValueError(f"{self.host}: dest must be a drive path without spaces, e.g. E:/patch, got {self.dest!r}")
+            if self.local:
+                raise ValueError(f"{self.host}: a windows server cannot be local")
+        elif not self.dest.startswith("/"):
             raise ValueError(f"{self.host}: dest must be an absolute path, got {self.dest!r}")
         if not self.items:
             raise ValueError(f"{self.host}: items is empty")

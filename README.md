@@ -20,7 +20,7 @@ Prototype scripts and the authentication findings that led here: `prototype/READ
 | one cycle | `opatchbot run 2026-10-CPU [--type DB,MW,PT,AP] [--refetch]` | Resolve the manifest from Oracle's ARU patch services, download with resume, verify, write `MANIFEST.md`, email. A file downloaded before is never downloaded again: it is hardlinked from its earlier copy, or, if that copy is gone, listed as "downloaded before" (`--refetch` downloads it again). With `--type`, only those patch types (see below). |
 | what to search | `opatchbot list`, `add`, `del`, `discover` | Show and maintain the inventory (software versions) in `config.yaml`; Oracle ids are looked up once at `add` time and pinned. |
 | look | `opatchbot status` | Cycle table and token expiry. `opatchbot resolve <cycle> [--type ...] [--email]` searches and prints the manifest without downloading or changing state (writes `manifest.review.json`/`MANIFEST.review.md` only); `--email` also mails it to `notify.recipients`. |
-| distribute | `opatchbot distribute 2026-11-CSPU [--host ...] [--dry-run]` | Copy each server's items (from `distribute.targets` in `config.yaml`) to `<dest>/Nov26/<item>/` with rsync over ssh, check every file's SHA-256 on the server, record what each server has. See "Distributing to servers". |
+| distribute | `opatchbot distribute 2026-11-CSPU [--host ...] [--dry-run]` | Copy each server's items (from `distribute.targets` in `config.yaml`) to `<dest>/Nov26/<item>/` (rsync over ssh to Linux, scp to Windows OpenSSH), check every file's SHA-256 on the server, record what each server has. See "Distributing to servers". |
 | housekeeping | `opatchbot prune --yes`, `opatchbot heartbeat` | Remove cycle folders beyond `keep_cycles` (never partial ones); monthly "alive" email. |
 
 Stage layout: `<stage_root>/<YYYY-MM-CPU|CSPU>/<area>/<item>/<file>` with `MANIFEST.md` and `manifest.json` per cycle.
@@ -121,6 +121,7 @@ distribute:
   targets:
     - {host: psfn-prd-db,  dest: /opt/data/patch, items: [db19-*]}
     - {host: pscs-dev-db1, dest: /opt/data/patch, items: [db21-*], local: true}   # the staging server: hardlinks
+    - {host: cs-dev-app1,  os: windows, user: opatchbot, dest: "E:/patch", items: [pt-8.61, ptmw-8.61]}
 ```
 
 ```bash
@@ -129,7 +130,7 @@ opatchbot distribute 2026-11-CSPU --host psfn-prd-db # one server
 opatchbot distribute 2026-11-CSPU                    # every server
 ```
 
-One-time setup per Linux server, as `oracle` on the staging server:
+One-time setup per **Linux** server, as `oracle` on the staging server:
 
 1. `ssh-keygen -t ed25519 -f ~/.ssh/opatchbot_ed25519 -N "" -C "opatchbot key from pscs-dev-db1"` (once).
 2. `ssh-copy-id -i ~/.ssh/opatchbot_ed25519.pub oracle@<server>`; optionally prefix that line in the server's
@@ -137,9 +138,31 @@ One-time setup per Linux server, as `oracle` on the staging server:
 3. `ssh -i ~/.ssh/opatchbot_ed25519 oracle@<server> true` once, to accept the host key.
 4. `rsync` must be installed on both servers, and `oracle` must be allowed to log in by ssh from the staging server.
 
+One-time setup per **Windows** server (Windows Server 2019 or later). No rsync on Windows: opatchbot copies with
+`scp` to Windows' OpenSSH Server and checks each file with `certutil -hashfile`. On the Windows server, in
+PowerShell as administrator:
+
+1. `Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0`, then
+   `Start-Service sshd; Set-Service -Name sshd -StartupType Automatic`.
+2. Allow port 22 from the staging server only: `Set-NetFirewallRule -Name OpenSSH-Server-In-TCP -RemoteAddress <staging IP>`.
+3. An unprivileged local account (not in Administrators): `New-LocalUser -Name opatchbot -Password (Read-Host -AsSecureString) -PasswordNeverExpires`.
+4. `New-Item -ItemType Directory -Force E:\patch` and `icacls E:\patch /grant "opatchbot:(OI)(CI)M"`.
+
+Then, as `oracle` on the staging server:
+
+5. `ssh opatchbot@<server> "mkdir .ssh"` (password once; creates the profile and accepts the host key).
+6. `printf 'from="%s" %s\n' "<staging IP>" "$(cat ~/.ssh/opatchbot_ed25519.pub)" > /tmp/ak` then
+   `scp /tmp/ak opatchbot@<server>:.ssh/authorized_keys`.
+7. `ssh -i ~/.ssh/opatchbot_ed25519 -o BatchMode=yes opatchbot@<server> "hostname && whoami"` must not prompt.
+
+Windows paths go to scp as `/E:/patch/...` (with the leading slash; without it the copy lands elsewhere). The
+account's default shell must be cmd.exe (the OpenSSH default). If group policy blocks local accounts from network
+logons, use an unprivileged domain account as `user` instead.
+
 Exit 0 when every server has every file verified, 1 otherwise. One unreachable server does not stop the others;
 the report names the cause (key not accepted, host key unknown, port 22 blocked, rsync missing). Items not shipped
-this cycle (e.g. quarterly database items in a CSPU month) are listed as notes. Windows servers are not supported yet.
+this cycle (e.g. quarterly database items in a CSPU month) are listed as notes. Copies to Windows do not resume: an
+interrupted file is sent again in full on the next run.
 
 ## Testing email
 

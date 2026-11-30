@@ -3,7 +3,9 @@
 Each target in config.yaml (`distribute.targets`) names a server, its base folder and the inventory items it
 receives. Files land in `<dest>/<cycle folder>/<item>/<file>` (cycle folder `Nov26` by default) together with
 the cycle's MANIFEST.md. Linux servers are reached with rsync over ssh as `distribute.user` with
-`distribute.ssh_key`; the staging server itself (`local: true`) gets hardlinks (or copies) without ssh.
+`distribute.ssh_key`; Windows servers with scp to Windows' OpenSSH Server (paths sent as /E:/patch/...; the
+remote shell is cmd.exe) and checked with `certutil -hashfile`; the staging server itself (`local: true`) gets
+hardlinks (or copies) without ssh.
 
 Every copied file is checked against the manifest's SHA-256 on the receiving server. `state_dir/distributed.json`
 records what each server has, so a re-run sends only files that are missing or changed and does not re-hash
@@ -16,6 +18,7 @@ import fnmatch
 import json
 import logging
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -124,6 +127,16 @@ def _login(cfg: Config, t: Target) -> str:
     return f"{t.user or cfg.distribute.user}@{t.host}"
 
 
+def _win(p: str) -> str:
+    """E:/patch/Nov26 -> E:\\patch\\Nov26 (for cmd.exe)."""
+    return p.replace("/", "\\")
+
+
+def _norm(t: Target, p: str) -> str:
+    """Comparable form of a path as the server reports it (Windows: forward slashes, case-insensitive)."""
+    return p.replace("\\", "/").lower() if t.os == "windows" else p
+
+
 def _remote(cfg: Config, t: Target, script: str, run: Runner) -> subprocess.CompletedProcess:
     if t.local:
         return run(["sh", "-c", script])
@@ -134,9 +147,14 @@ def _prepare(cfg: Config, t: Target, sends: list[Send], run: Runner) -> dict[str
     """Create the folders and return {remote path: size} for files already there (one round trip)."""
     dirs = sorted({s.remote_dir for s in sends})
     paths = [f"{s.remote_dir}/{s.file.name}" for s in sends]
-    script = ("set -e; mkdir -p " + " ".join(shlex.quote(d) for d in dirs) + "; for f in "
-              + " ".join(shlex.quote(p) for p in paths)
-              + '; do if [ -f "$f" ]; then printf "%s %s\\n" "$(wc -c < "$f" | tr -d " ")" "$f"; fi; done')
+    if t.os == "windows":  # cmd.exe: mkdir makes parents; %~zF is the size, %~fF the full path
+        script = (" & ".join(f'(mkdir "{_win(d)}" 2>nul)' for d in dirs)
+                  + " & for %F in (" + " ".join(f'"{_win(p)}"' for p in paths) + ") do @if exist %F echo %~zF %~fF"
+                  + " & exit /b 0")
+    else:
+        script = ("set -e; mkdir -p " + " ".join(shlex.quote(d) for d in dirs) + "; for f in "
+                  + " ".join(shlex.quote(p) for p in paths)
+                  + '; do if [ -f "$f" ]; then printf "%s %s\\n" "$(wc -c < "$f" | tr -d " ")" "$f"; fi; done')
     r = _remote(cfg, t, script, run)
     if r.returncode != 0:
         raise RuntimeError(_explain(cfg, t, r))
@@ -144,7 +162,7 @@ def _prepare(cfg: Config, t: Target, sends: list[Send], run: Runner) -> dict[str
     for line in r.stdout.splitlines():
         size, _, path = line.strip().partition(" ")
         if size.isdigit():
-            sizes[path] = int(size)
+            sizes[_norm(t, path)] = int(size)
     return sizes
 
 
@@ -167,8 +185,11 @@ def _copy(cfg: Config, t: Target, sends: list[Send], run: Runner) -> list[tuple[
                 except OSError as e:
                     errors.append((s.file.name, str(e)))
             continue
-        args = ["rsync", "-a", "--partial", "--timeout=600", "-e", shlex.join(_ssh_base(cfg, t)),
-                *[str(s.source) for s in group], f"{_login(cfg, t)}:{d}/"]
+        if t.os == "windows":  # Windows OpenSSH: the drive path needs a leading slash (/E:/patch/...)
+            args = ["scp", "-q", *_ssh_base(cfg, t)[1:], *[str(s.source) for s in group], f"{_login(cfg, t)}:/{d}/"]
+        else:
+            args = ["rsync", "-a", "--partial", "--timeout=600", "-e", shlex.join(_ssh_base(cfg, t)),
+                    *[str(s.source) for s in group], f"{_login(cfg, t)}:{d}/"]
         r = run(args)
         if r.returncode != 0:
             msg = _explain(cfg, t, r)
@@ -181,8 +202,21 @@ def _hashes(cfg: Config, t: Target, paths: list[str], run: Runner) -> dict[str, 
         return {}
     if t.local:
         return {p: sha256_of(Path(p)) for p in paths if Path(p).is_file()}
-    r = _remote(cfg, t, "sha256sum -- " + " ".join(shlex.quote(p) for p in paths), run)
     out = {}
+    if t.os == "windows":
+        r = _remote(cfg, t, " & ".join(f'certutil -hashfile "{_win(p)}" SHA256' for p in paths), run)
+        current = None
+        for line in r.stdout.splitlines():
+            m = re.match(r"^SHA256 hash of (.+?):?\s*$", line.strip(), re.I)
+            if m:
+                current = _norm(t, m.group(1))
+                continue
+            h = line.strip().replace(" ", "").lower()
+            if current and re.fullmatch(r"[0-9a-f]{64}", h):
+                out[current] = h
+                current = None
+        return out
+    r = _remote(cfg, t, "sha256sum -- " + " ".join(shlex.quote(p) for p in paths), run)
     for line in r.stdout.splitlines():
         h, _, p = line.strip().partition("  ")
         if len(h) == 64:
@@ -204,6 +238,9 @@ def _explain(cfg: Config, t: Target, r: subprocess.CompletedProcess) -> str:
         hint = " (cannot reach port 22; firewall?)"
     elif "rsync: command not found" in low or "rsync: not found" in low:
         hint = f" (install rsync on {t.host})"
+    elif t.os == "windows" and "permission denied" in low:
+        hint = (f" ({t.user or cfg.distribute.user} cannot write there; on {t.host}: "
+                f"icacls {_win(t.dest)} /grant \"{t.user or cfg.distribute.user}:(OI)(CI)M\")")
     return f"exit {r.returncode}: {err}{hint}"
 
 
@@ -231,7 +268,7 @@ def distribute_target(cfg: Config, manifest: Manifest, t: Target, ledger: Ledger
     def path(s: Send) -> str:
         return f"{s.remote_dir}/{s.file.name}"
 
-    known = [s for s in sends if sizes.get(path(s)) == s.file.size
+    known = [s for s in sends if sizes.get(_norm(t, path(s))) == s.file.size
              and host_rec.get(key(s.file), {}).get("path") == path(s)]
     todo = [s for s in sends if s not in known]
     res.present = [path(s) for s in known]
@@ -244,7 +281,7 @@ def distribute_target(cfg: Config, manifest: Manifest, t: Target, ledger: Ledger
             res.failed.append((s.file.name, errors[s.file.name]))
             continue
         want = (s.file.sha256 or "").lower()
-        have = got.get(path(s))
+        have = got.get(_norm(t, path(s)))
         if want and have != want:
             res.failed.append((s.file.name, "SHA-256 on the server does not match the manifest"
                                if have else "could not read the copied file to check it"))

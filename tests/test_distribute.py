@@ -191,14 +191,126 @@ def test_example_config_has_the_linux_servers():
     assert {"psfn-prd-db", "advance-dev-db", "advance-prd-db", "pscs-prd-db1", "pscs-dev-db1"} <= set(hosts)
     assert hosts["pscs-dev-db1"].local and hosts["psfn-prd-db"].dest == "/opt/data/patch"
     assert cfg.distribute.ssh_key == "/home/oracle/.ssh/opatchbot_ed25519"
+    win = {h: t for h, t in hosts.items() if t.os == "windows"}
+    assert set(win) == {"cs-dev-app1", "cs-prd-app1", "cs-prd-app2", "hrfn-prd-app1"}
+    assert all(t.dest == "E:/patch" and t.user == "opatchbot" for t in win.values())
+    assert win["hrfn-prd-app1"].items == ["pt-8.62", "ptmw-8.62", "hcm-9.2", "fscm-9.2"]
 
 
-def test_windows_targets_are_refused_for_now(tmp_path):
-    text = (ROOT / "config.example.yaml").read_text()
-    text = text.replace("{host: psfn-prd-db,", "{host: psfn-prd-db, os: windows,")
+def test_bad_os_and_windows_dest_are_refused(tmp_path):
+    with pytest.raises(ValueError, match="linux or windows"):
+        Target("psfn-prd-db", "/opt/data/patch", ["db19-*"], os="aix")
+    with pytest.raises(ValueError, match="drive path"):
+        Target("cs-dev-app1", "E:/my patches", ["pt-8.61"], os="windows")
+    text = (ROOT / "config.example.yaml").read_text().replace("{host: psfn-prd-db,", "{host: psfn-prd-db, os: aix,")
     p = tmp_path / "c.yaml"; p.write_text(text)
-    with pytest.raises(ConfigError, match="linux only"):
+    with pytest.raises(ConfigError, match="linux or windows"):
         load_config(p)
+
+
+def test_windows_dest_accepts_backslashes():
+    t = Target("cs-dev-app1", "E:\\patch\\", ["pt-8.61"], os="windows")
+    assert t.dest == "E:/patch"
+    with pytest.raises(ValueError, match="cannot be local"):
+        Target("cs-dev-app1", "E:/patch", ["pt-8.61"], os="windows", local=True)
+
+
+# -- Windows servers ---------------------------------------------------------------------------------------
+def pt_entry(item, area, files):
+    return ManifestEntry(item, area, "resolved", "40014041", "PT 8.61.24 PRODUCT PATCH DPK", 233,
+                         datetime(2026, 10, 19, tzinfo=timezone.utc), "newest", files, [])
+
+
+@pytest.fixture
+def wcfg(tmp_path):
+    c = Config(tmp_path / "stage", tmp_path / "state", 3, 7, 14, NotifyConfig("h", 25, "a@b", ["c@d"], "stdout"), [])
+    m = Manifest("2026-10-CPU", "CPU", date(2026, 10, 20), datetime.now(timezone.utc), [
+        pt_entry("pt-8.61", "peopletools", [pf("PEOPLETOOLS-WIN-8.61.24_1of4.zip"), pf("PEOPLETOOLS-WIN-8.61.24_2of4.zip")]),
+        pt_entry("ptmw-8.61", "middleware", [pf("PT-MW-DPK-WIN-8.61-261026.zip")]),
+        pt_entry("pt-8.62", "peopletools", [pf("PEOPLETOOLS-WIN-8.62.14_1of4.zip")]),
+    ])
+    fetch_manifest(m, c, OkClient(), parallel=1)
+    c.distribute = DistributeConfig(targets=[
+        Target("cs-dev-app1", "E:/patch", ["pt-8.61", "ptmw-8.61"], os="windows", user="opatchbot"),
+    ], ssh_key="/home/oracle/.ssh/opatchbot_ed25519")
+    return c
+
+
+class FakeWindows:
+    """Behaves like Windows OpenSSH + cmd.exe for the commands opatchbot sends; drive E: is a tmp folder."""
+    def __init__(self, root, corrupt=False, deny_write=False):
+        self.root, self.calls, self.corrupt, self.deny_write = Path(root), [], corrupt, deny_write
+
+    def local(self, winpath):
+        drive, _, rest = winpath.replace("\\", "/").lstrip("/").partition(":")
+        return self.root / drive.upper() / rest.lstrip("/")
+
+    def __call__(self, args):
+        import re as _re
+        self.calls.append(args)
+        if args[0] == "scp":
+            assert args[-1].startswith("opatchbot@cs-dev-app1:/E:/"), args[-1]  # leading slash before the drive
+            if self.deny_write:
+                return subprocess.CompletedProcess(args, 1, "", "scp: /E:/patch/x: Permission denied")
+            dest = self.local(args[-1].split(":", 1)[1])
+            for src in [a for a in args[1:-1] if a.startswith("/") and Path(a).is_file()]:
+                data = Path(src).read_bytes()
+                (dest / Path(src).name).write_bytes(b"q" * len(data) if self.corrupt and src.endswith(".zip") else data)
+            return subprocess.CompletedProcess(args, 0, "", "")
+        assert args[0] == "ssh" and args[-2] == "opatchbot@cs-dev-app1"
+        script, out = args[-1], []
+        for d in _re.findall(r'mkdir "([^"]+)"', script):
+            self.local(d).mkdir(parents=True, exist_ok=True)
+        m = _re.search(r"for %F in \((.*?)\) do @if exist %F echo %~zF %~fF", script)
+        if m:
+            for w in _re.findall(r'"([^"]+)"', m.group(1)):
+                if self.local(w).is_file():
+                    out.append(f"{self.local(w).stat().st_size} {w}")
+        for w in _re.findall(r'certutil -hashfile "([^"]+)" SHA256', script):
+            f = self.local(w)
+            if f.is_file():
+                h = hashlib.sha256(f.read_bytes()).hexdigest()
+                out += [f"SHA256 hash of {w}:", h, "CertUtil: -hashfile command completed successfully."]
+            else:
+                out += ["CertUtil: -hashfile command FAILED: 0x80070002 (WIN32: 2 ERROR_FILE_NOT_FOUND)"]
+        return subprocess.CompletedProcess(args, 0, "\r\n".join(out) + "\r\n", "")
+
+
+def test_windows_copies_with_scp_and_checks_with_certutil(wcfg, tmp_path):
+    win = FakeWindows(tmp_path / "win")
+    res = distribute(wcfg, "2026-10-CPU", run=win)
+    assert res[0].ok and len(res[0].sent) == 3, report("2026-10-CPU", res)
+    assert (tmp_path / "win" / "E" / "patch" / "Oct26" / "pt-8.61" / "PEOPLETOOLS-WIN-8.61.24_1of4.zip").read_bytes() == BODY
+    assert (tmp_path / "win" / "E" / "patch" / "Oct26" / "MANIFEST.md").exists()
+    assert not (tmp_path / "win" / "E" / "patch" / "Oct26" / "pt-8.62").exists()  # not this server's item
+    scp = next(a for a in win.calls if a[0] == "scp")
+    assert scp[:2] == ["scp", "-q"] and "-i" in scp and "BatchMode=yes" in scp
+    ssh = next(a for a in win.calls if a[0] == "ssh")
+    assert 'mkdir "E:\\patch\\Oct26\\pt-8.61"' in ssh[-1] and ssh[-1].endswith("& exit /b 0")
+
+
+def test_windows_rerun_sends_nothing(wcfg, tmp_path):
+    distribute(wcfg, "2026-10-CPU", run=FakeWindows(tmp_path / "win"))
+    win = FakeWindows(tmp_path / "win")
+    res = distribute(wcfg, "2026-10-CPU", run=win)
+    assert res[0].ok and res[0].sent == [] and len(res[0].present) == 3
+    assert not any("certutil" in a[-1] for a in win.calls if a[0] == "ssh")
+    assert not [a for a in win.calls if a[0] == "scp" and any(x.endswith(".zip") for x in a)]
+
+
+def test_windows_checksum_mismatch(wcfg, tmp_path):
+    res = distribute(wcfg, "2026-10-CPU", run=FakeWindows(tmp_path / "win", corrupt=True))
+    assert not res[0].ok and len(res[0].failed) == 3 and "SHA-256" in res[0].failed[0][1]
+
+
+def test_windows_write_refused_names_the_fix(wcfg, tmp_path):
+    res = distribute(wcfg, "2026-10-CPU", run=FakeWindows(tmp_path / "win", deny_write=True))
+    assert not res[0].ok and 'icacls E:\\patch /grant "opatchbot:(OI)(CI)M"' in res[0].failed[0][1]
+
+
+def test_windows_dry_run_shows_forward_slash_paths(wcfg):
+    res = distribute(wcfg, "2026-10-CPU", dry_run=True, run=FakeWindows("/nonexistent"))
+    assert res[0].sent[0] == "E:/patch/Oct26/pt-8.61/PEOPLETOOLS-WIN-8.61.24_1of4.zip"
 
 
 def _svc(cfg):

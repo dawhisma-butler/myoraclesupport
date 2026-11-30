@@ -56,9 +56,11 @@ inventory:
   - {name: db21-opatch, area: database, selector: opatch,            cadence: quarterly, platform_id: 226, product_id: 9480, release_id: 600000000153639, params: {bug: 6880880, release_prefix: "21."}}
 
 # Servers that receive patch files (`opatchbot distribute <cycle>`). Each server gets its items in
-# <dest>/<Nov26>/<item>/<file> plus the cycle's MANIFEST.md, copied with rsync over ssh as `user` with `ssh_key`
-# and checked against the manifest's SHA-256 there. `items` are inventory item names; * matches any characters.
-# `local: true` is the staging server itself: hardlinks, no ssh. Windows servers are not supported yet.
+# <dest>/<Nov26>/<item>/<file> plus the cycle's MANIFEST.md and checked against the manifest's SHA-256 there.
+# Linux: rsync over ssh as `user` with `ssh_key`. Windows (os: windows): scp to Windows' OpenSSH Server as the
+# target's `user` (an unprivileged account with write access to dest), checked with certutil.
+# `items` are inventory item names; * matches any characters. `local: true` is the staging server itself
+# (hardlinks, no ssh).
 distribute:
   user: oracle
   ssh_key: /home/oracle/.ssh/opatchbot_ed25519
@@ -69,3 +71,7 @@ distribute:
     - {host: psfn-prd-db,    dest: /opt/data/patch, items: [db19-*]}
     - {host: pscs-prd-db1,   dest: /opt/data/patch, items: [db21-*]}
     - {host: pscs-dev-db1,   dest: /opt/data/patch, items: [db21-*], local: true}
+    - {host: cs-dev-app1,    os: windows, user: opatchbot, dest: "E:/patch", items: [pt-8.61, ptmw-8.61]}
+    - {host: cs-prd-app1,    os: windows, user: opatchbot, dest: "E:/patch", items: [pt-8.61, ptmw-8.61]}
+    - {host: cs-prd-app2,    os: windows, user: opatchbot, dest: "E:/patch", items: [pt-8.61, ptmw-8.61]}
+    - {host: hrfn-prd-app1,  os: windows, user: opatchbot, dest: "E:/patch", items: [pt-8.62, ptmw-8.62, hcm-9.2, fscm-9.2]}
