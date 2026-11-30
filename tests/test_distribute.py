@@ -261,11 +261,17 @@ class FakeWindows:
         script, out = args[-1], []
         for d in _re.findall(r'mkdir "([^"]+)"', script):
             self.local(d).mkdir(parents=True, exist_ok=True)
-        m = _re.search(r"for %F in \((.*?)\) do @if exist %F echo %~zF %~fF", script)
+        m = _re.search(r"(\(?)for %F in \((.*?)\) do @if exist %F echo %~zF %~fF(\)?)(.*)$", script)
         if m:
-            for w in _re.findall(r'"([^"]+)"', m.group(1)):
+            # cmd.exe: unless the loop is wrapped in ( ), everything after `do` on the line is the loop body,
+            # so a trailing `& exit /b 0` would end the loop after the first file it reports
+            wrapped = m.group(1) == "(" and m.group(3) == ")"
+            stops_early = not wrapped and "exit" in m.group(4)
+            for w in _re.findall(r'"([^"]+)"', m.group(2)):
                 if self.local(w).is_file():
                     out.append(f"{self.local(w).stat().st_size} {w}")
+                    if stops_early:
+                        break
         for w in _re.findall(r'certutil -hashfile "([^"]+)" SHA256', script):
             f = self.local(w)
             if f.is_file():
@@ -286,10 +292,10 @@ def test_windows_copies_with_scp_and_checks_with_certutil(wcfg, tmp_path):
     scp = next(a for a in win.calls if a[0] == "scp")
     assert scp[:2] == ["scp", "-q"] and "-i" in scp and "BatchMode=yes" in scp
     ssh = next(a for a in win.calls if a[0] == "ssh")
-    assert 'mkdir "E:\\patch\\Oct26\\pt-8.61"' in ssh[-1] and ssh[-1].endswith("& exit /b 0")
+    assert 'mkdir "E:\\patch\\Oct26\\pt-8.61"' in ssh[-1] and ssh[-1].endswith("echo %~zF %~fF) & exit /b 0")
 
 
-def test_windows_rerun_sends_nothing(wcfg, tmp_path):
+def test_windows_rerun_sends_nothing(wcfg, tmp_path):  # cs-prd-app1, 2026-11-CSPU: "4 copied, 1 already there"
     distribute(wcfg, "2026-10-CPU", run=FakeWindows(tmp_path / "win"))
     win = FakeWindows(tmp_path / "win")
     res = distribute(wcfg, "2026-10-CPU", run=win)

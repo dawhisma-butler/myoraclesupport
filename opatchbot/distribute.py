@@ -148,8 +148,10 @@ def _prepare(cfg: Config, t: Target, sends: list[Send], run: Runner) -> dict[str
     dirs = sorted({s.remote_dir for s in sends})
     paths = [f"{s.remote_dir}/{s.file.name}" for s in sends]
     if t.os == "windows":  # cmd.exe: mkdir makes parents; %~zF is the size, %~fF the full path
+        # The loop is in ( ): otherwise cmd treats the trailing `& exit /b 0` as part of the loop body and stops
+        # after the first file it lists (seen on cs-prd-app1: files already there were sent again).
         script = (" & ".join(f'(mkdir "{_win(d)}" 2>nul)' for d in dirs)
-                  + " & for %F in (" + " ".join(f'"{_win(p)}"' for p in paths) + ") do @if exist %F echo %~zF %~fF"
+                  + " & (for %F in (" + " ".join(f'"{_win(p)}"' for p in paths) + ") do @if exist %F echo %~zF %~fF)"
                   + " & exit /b 0")
     else:
         script = ("set -e; mkdir -p " + " ".join(shlex.quote(d) for d in dirs) + "; for f in "
