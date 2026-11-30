@@ -25,6 +25,15 @@ class ManifestEntry:
     verified: list[str] = field(default_factory=list)
     # files downloaded in an earlier run whose copy is gone (pruned/moved); not fetched again: {file: note}
     earlier: dict[str, str] = field(default_factory=dict)
+    # add-on patch (a watched bug number) that goes on top of an inventory item's bundle: the item's name and the
+    # bundle patch that was current when it was downloaded. None for the item's own bundle.
+    base: str | None = None
+    base_patch: str | None = None
+
+    @property
+    def target_item(self) -> str:
+        """The inventory item this entry belongs to (for distribution and retention)."""
+        return self.base or self.item
 
     def has(self, name: str) -> bool:
         """The file is in this cycle folder (verified) or was downloaded before and deliberately not refetched."""

@@ -16,14 +16,16 @@ Prototype scripts and the authentication findings that led here: `prototype/READ
 |---|---|---|
 | sign in | `opatchbot login` | Headless Chromium signs in to login.oracle.com with `MOS_USER`/`MOS_PASS` and the authenticator code (generated from `MOS_TOTP_SEED`, or typed). Saves the session to `secrets_dir/session.json`. Run once at setup; the weekly `opatchbot-login.timer` repeats it so the session never goes stale, and with `auto_login: true` any command that needs a token signs in again by itself (once per run) if Oracle has expired the session. |
 | mint a token | `opatchbot token` | Uses the saved session to open Oracle's token page and store a 1-hour download token. Runs automatically whenever a token is needed. |
-| daily | `opatchbot monitor` | Parses https://www.oracle.com/security-alerts/, marks cycles released, runs due cycles once per day each until their window closes (even after everything visible is fetched, because Oracle adds CPU-dated patchsets for up to two weeks), emails late/needs-human notices. |
+| daily | `opatchbot monitor` | Parses https://www.oracle.com/security-alerts/, marks cycles released, runs due cycles once per day each until their window closes (even after everything visible is fetched, because Oracle adds CPU-dated patchsets for up to two weeks), emails late/needs-human notices, then runs the out-of-band check (below). |
+| between cycles | `opatchbot oob [--dry-run]`, `opatchbot watch <bug> --item <item>` | Out-of-band patches: bundles Oracle releases between cycles, watched add-on patches and Security Alerts. Part of the daily `monitor`; `oob` runs it now. See "Out-of-band patches". |
 | one cycle | `opatchbot run 2026-10-CPU [--type DB,MW,PT,AP] [--refetch]` | Resolve the manifest from Oracle's ARU patch services, download with resume, verify, write `MANIFEST.md`, email. A file downloaded before is never downloaded again: it is hardlinked from its earlier copy, or, if that copy is gone, listed as "downloaded before" (`--refetch` downloads it again). With `--type`, only those patch types (see below). |
 | what to search | `opatchbot list`, `add`, `del`, `discover` | Show and maintain the inventory (software versions) in `config.yaml`; Oracle ids are looked up once at `add` time and pinned. |
 | look | `opatchbot status` | Cycle table and token expiry. `opatchbot resolve <cycle> [--type ...] [--email]` searches and prints the manifest without downloading or changing state (writes `manifest.review.json`/`MANIFEST.review.md` only); `--email` also mails it to `notify.recipients`. |
 | distribute | `opatchbot distribute 2026-11-CSPU [--host ...] [--dry-run]` | Copy each server's items (from `distribute.targets` in `config.yaml`) to `<dest>/Nov26/<item>/` (rsync over ssh to Linux, scp to Windows OpenSSH), check every file's SHA-256 on the server, record what each server has. See "Distributing to servers". |
-| housekeeping | `opatchbot prune --yes`, `opatchbot heartbeat` | Remove cycle folders beyond `keep_cycles` (never partial ones); monthly "alive" email. |
+| housekeeping | `opatchbot prune [--host ...] [--yes]`, `opatchbot heartbeat` | Keep the newest `keep_bundles` bundles of each item and remove older ones, on the staging server or the servers (see "Removing old bundles"); monthly "alive" email. |
 
-Stage layout: `<stage_root>/<YYYY-MM-CPU|CSPU>/<area>/<item>/<file>` with `MANIFEST.md` and `manifest.json` per cycle.
+Stage layout: `<stage_root>/<YYYY-MM-CPU|CSPU|OOB>/<area>/<item>/<file>` with `MANIFEST.md` and `manifest.json` per
+cycle. `YYYY-MM-OOB` holds the month's out-of-band downloads.
 
 ## Server layout (Oracle Linux 8/9)
 
@@ -172,6 +174,69 @@ the report names the cause (key not accepted, host key unknown, port 22 blocked,
 this cycle (e.g. quarterly database items in a CSPU month) are listed as notes. Copies to Windows do not resume: an
 interrupted file is sent again in full on the next run.
 
+## Out-of-band patches
+
+Oracle also releases fixes between the scheduled cycles: Security Alerts for flaws too critical to wait, and
+bundles released early or re-issued (e.g. a PT-MW-DPK with a WebLogic fix). The daily `monitor` checks for them
+after the scheduled cycles; `opatchbot oob` runs the same check now (`--dry-run` shows what it would download and
+changes nothing).
+
+1. **Newer bundles.** For each item with the check on, Oracle is searched as a cycle would search, without the
+   date window, and the result is compared with the newest bundle already staged for that item. A newer patch, or
+   the same patch re-issued with different files, is downloaded at once. The check is on for PeopleTools,
+   middleware and database bundles and off for application release patchsets (they ship weekly), PUM images and
+   OPatch, which wait for the next cycle; set `oob: true` or `oob: false` on an inventory item to change that.
+   An item is skipped while a scheduled cycle that includes it is in its window, since that cycle's run picks up
+   anything new.
+2. **Watched add-on patches.** When a Security Alert's fix is a separate patch to apply on top of a bundle,
+   have opatchbot fetch it as soon as Oracle publishes it:
+
+   ```bash
+   opatchbot watch 38123456 --item ptmw-8.61 --note CVE-2026-1234
+   opatchbot watch                      # list watched patches and whether they are downloaded
+   opatchbot unwatch 38123456
+   ```
+
+   The `--item` decides its folder (`<item>-<bug>`), which servers receive it (those that receive the item) and
+   how long it is kept (as long as the bundle it was downloaded for).
+3. **Security Alerts.** New alerts on https://www.oracle.com/security-alerts/ (and new revisions of them) are
+   read; when an alert names an item's products (by area: PeopleTools; WebLogic, Tuxedo, Java SE for middleware;
+   Oracle Database for database items; override with `alert_products: [...]` on an item), an **URGENT** email
+   gives the CVE, its CVSS score, the items concerned and whether a new bundle was downloaded. The first check
+   only records the alerts already listed.
+
+Downloads go into the month's folder `<stage_root>/YYYY-MM-OOB/` and are distributed like a cycle:
+`opatchbot distribute 2026-12-OOB` copies them to `<dest>/Dec26-OOB/<item>/` on the servers that receive those
+items. A download that fails part way is retried every day. Emails: `[opatchbot] out-of-band patch: <item>
+<patch>` and `[opatchbot] URGENT Security Alert: <CVE> (<items>)`.
+
+## Removing old bundles
+
+Bundles are cumulative, so only the newest few of each item are worth keeping. `prune` keeps the newest
+`keep_bundles` (default 2: the current bundle and the one before it, for servers patched later and for rollback)
+of **each item**, wherever they are, and removes older ones:
+
+```bash
+opatchbot prune                      # staging server: show what would be removed
+opatchbot prune --yes                # ... and remove it
+opatchbot prune --host all           # every server in distribute.targets: show
+opatchbot prune --host cs-dev-app1 --yes
+```
+
+* Counting is per item, not per folder: a quarterly item's current bundle stays in its CPU folder however many
+  CSPU folders come after it.
+* A bundle counts toward the ones kept only once all its files are verified (on the staging server) or all were
+  copied and checked (on a server), so a download in progress never pushes out a good copy.
+* Add-on patches go with the bundle they were downloaded for. Patch numbers listed in `keep_patches` are never
+  removed. A server can keep a different number with `keep: N` on its target.
+* On the staging server, removed files stay in the download record (they are never downloaded again by mistake;
+  `--refetch` gets one back) and their manifest entry says "removed by prune"; empty folders, and cycle folders
+  with nothing left, are removed. Files in `superseded/` folders are removed too.
+* On the servers, `prune --host` uses `distributed.json` (what each server was sent) and removes empty item
+  folders and cycle folders left with only `MANIFEST.md`.
+* With `auto_prune: true` the staging server is pruned automatically after a cycle, or an out-of-band download,
+  is fully verified, and the email lists what was removed. Servers are only pruned by `prune --host`.
+
 ## Testing email
 
 ```bash
@@ -193,6 +258,8 @@ denied), the relay does not accept mail from this host or sender.
 | `[opatchbot] <cycle>: ... (window closed)` | final state for the cycle | handle leftovers by hand |
 | `[opatchbot] <cycle>: needs human` | Oracle session expired and unattended re-login was off or failed (e.g. password changed) | fix `secrets.env`, run `opatchbot login` on the server |
 | `[opatchbot] <cycle>: no release detected` | scheduled date passed with no advisory | check the security-alerts page / page format |
+| `[opatchbot] URGENT Security Alert: <CVE> (<items>)` | Oracle published an out-of-band fix for software in the inventory | read the alert; distribute and apply the `YYYY-MM-OOB` download, or `opatchbot watch` the patch it names |
+| `[opatchbot] out-of-band patch: <item> <patch>` | Oracle released a newer bundle between cycles; it is downloaded into `YYYY-MM-OOB` | `opatchbot distribute YYYY-MM-OOB` |
 | `[opatchbot] heartbeat` | monthly alive signal | none |
 
 ## Inventory and selectors
@@ -237,7 +304,7 @@ Quarterly items are reported as "not expected" in CSPU months.
   Tuesday) and detects a release through the patch service instead: a new PeopleTools product DPK for the first
   PeopleTools item in the inventory, released no earlier than `window_before_days` before the scheduled date.
 * Exit codes: 0 fetched, 1 partial, 2 needs human (run `opatchbot login`), 3 failed (window closed with gaps), 4 error (transient; retried next day), 5 another run in progress, 6 email relay failed.
-* `monitor`, `run`, `fetch`, `add` and `del` take a lock (`state_dir/opatchbot.lock`), so they never run at the same
+* `monitor`, `run`, `fetch`, `add`, `del`, `distribute`, `prune`, `oob`, `watch` and `unwatch` take a lock (`state_dir/opatchbot.lock`), so they never run at the same
   time; a second one exits 5. Session and token files are replaced atomically, so the weekly login cannot
   disturb a running download.
 * A 401 from Oracle triggers one forced token refresh from the saved session and a retry before a "needs human" email is sent.

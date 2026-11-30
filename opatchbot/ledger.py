@@ -21,7 +21,7 @@ from .aru import PatchFile
 
 log = logging.getLogger(__name__)
 FILENAME = "downloaded.json"
-CYCLE_DIR = re.compile(r"\d{4}-\d{2}-(CPU|CSPU)")
+from .state import CYCLE_ID as CYCLE_DIR  # noqa: E402
 
 
 @dataclass

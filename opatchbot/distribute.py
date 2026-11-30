@@ -30,7 +30,7 @@ from typing import Callable
 from .aru import PatchFile, sha256_of
 from .config import Config, Target
 from .ledger import Ledger, key
-from .manifest import Manifest
+from .manifest import Manifest, ManifestEntry
 
 log = logging.getLogger(__name__)
 RECORD = "distributed.json"
@@ -42,11 +42,15 @@ def _run(args: list[str]) -> subprocess.CompletedProcess:
 
 
 def cycle_dirname(cycle_id: str, fmt: str = "{mon}{yy}") -> str:
-    """'2026-11-CSPU' -> 'Nov26' with the default format."""
+    """'2026-11-CSPU' -> 'Nov26' with the default format; out-of-band downloads get their own folder: '2026-12-OOB'
+    -> 'Dec26-OOB' (unless the format already names the kind)."""
     year, month, kind = cycle_id.split("-")
     y, m = int(year), int(month)
-    return fmt.format(mon=calendar.month_abbr[m], yy=f"{y % 100:02d}", yyyy=f"{y:04d}", mm=f"{m:02d}",
+    name = fmt.format(mon=calendar.month_abbr[m], yy=f"{y % 100:02d}", yyyy=f"{y:04d}", mm=f"{m:02d}",
                       kind=kind, cycle=cycle_id)
+    if kind == "OOB" and "{kind}" not in fmt and "{cycle}" not in fmt:
+        name += "-OOB"
+    return name
 
 
 @dataclass
@@ -55,6 +59,7 @@ class Send:
     file: PatchFile
     source: Path | None  # None: not on the staging server
     remote_dir: str
+    entry: "ManifestEntry | None" = None
 
 
 @dataclass
@@ -90,6 +95,14 @@ def _save_record(state_dir: Path, rec: dict) -> None:
     tmp.replace(p)
 
 
+def file_info(e: "ManifestEntry | None") -> dict:
+    """What a distributed file is, kept in distributed.json so `prune --host` can tell bundles apart later."""
+    if e is None:
+        return {}
+    return {"item": e.target_item, "patch": e.patch, "released": e.released.isoformat() if e.released else None,
+            "files": len(e.files), "addon": e.item if e.base else None, "base_patch": e.base_patch}
+
+
 # -- planning ---------------------------------------------------------------------------------------------
 def plan(cfg: Config, manifest: Manifest, target: Target, ledger: Ledger) -> tuple[list[Send], list[str]]:
     """Files this target should have for the cycle, with where to read each one on the staging server."""
@@ -98,17 +111,17 @@ def plan(cfg: Config, manifest: Manifest, target: Target, ledger: Ledger) -> tup
     notes: list[str] = []
     matched = set()
     for e in manifest.entries:
-        if not any(fnmatch.fnmatchcase(e.item, pat) for pat in target.items):
+        if not any(fnmatch.fnmatchcase(e.target_item, pat) for pat in target.items):
             continue
-        matched.add(e.item)
+        matched.add(e.target_item)
         if e.status != "resolved":
             notes.append(f"{e.item}: {e.status.replace('_', ' ')} this cycle ({e.reason})")
             continue
         for f in e.files:
             here = cfg.stage_root / manifest.cycle_id / e.area / e.item / f.name
             src = here if (f.name in e.verified and here.is_file()) else ledger.copy_on_disk(f)
-            sends.append(Send(e.item, f, src, f"{base}/{e.item}"))
-    for pat in target.items:
+            sends.append(Send(e.item, f, src, f"{base}/{e.item}", e))
+    for pat in target.items if manifest.kind != "OOB" else []:  # an out-of-band folder holds only a few items
         if not any(fnmatch.fnmatchcase(i, pat) for i in matched):
             notes.append(f"{pat}: no such item in this cycle's manifest")
     return sends, notes
@@ -145,16 +158,19 @@ def _remote(cfg: Config, t: Target, script: str, run: Runner) -> subprocess.Comp
 
 def _prepare(cfg: Config, t: Target, sends: list[Send], run: Runner) -> dict[str, int]:
     """Create the folders and return {remote path: size} for files already there (one round trip)."""
-    dirs = sorted({s.remote_dir for s in sends})
-    paths = [f"{s.remote_dir}/{s.file.name}" for s in sends]
+    return _sizes(cfg, t, [f"{s.remote_dir}/{s.file.name}" for s in sends], run, sorted({s.remote_dir for s in sends}))
+
+
+def _sizes(cfg: Config, t: Target, paths: list[str], run: Runner, dirs: list[str] = ()) -> dict[str, int]:
+    """{remote path: size} for those of `paths` that exist, after creating `dirs` (one round trip)."""
     if t.os == "windows":  # cmd.exe: mkdir makes parents; %~zF is the size, %~fF the full path
         # The loop is in ( ): otherwise cmd treats the trailing `& exit /b 0` as part of the loop body and stops
         # after the first file it lists (seen on cs-prd-app1: files already there were sent again).
-        script = (" & ".join(f'(mkdir "{_win(d)}" 2>nul)' for d in dirs)
-                  + " & (for %F in (" + " ".join(f'"{_win(p)}"' for p in paths) + ") do @if exist %F echo %~zF %~fF)"
+        script = ("".join(f'(mkdir "{_win(d)}" 2>nul) & ' for d in dirs)
+                  + "(for %F in (" + " ".join(f'"{_win(p)}"' for p in paths) + ") do @if exist %F echo %~zF %~fF)"
                   + " & exit /b 0")
     else:
-        script = ("set -e; mkdir -p " + " ".join(shlex.quote(d) for d in dirs) + "; for f in "
+        script = (("set -e; mkdir -p " + " ".join(shlex.quote(d) for d in dirs) + "; " if dirs else "") + "for f in "
                   + " ".join(shlex.quote(p) for p in paths)
                   + '; do if [ -f "$f" ]; then printf "%s %s\\n" "$(wc -c < "$f" | tr -d " ")" "$f"; fi; done')
     r = _remote(cfg, t, script, run)
@@ -166,6 +182,34 @@ def _prepare(cfg: Config, t: Target, sends: list[Send], run: Runner) -> dict[str
         if size.isdigit():
             sizes[_norm(t, path)] = int(size)
     return sizes
+
+
+def remove_files(cfg: Config, t: Target, paths: list[str], run: Runner = None) -> list[str]:
+    """Delete files on a server, then the item folders left empty and cycle folders that hold nothing but
+    MANIFEST.md. Returns the paths that are still there afterwards (empty list = all gone)."""
+    run = run or _run
+    if not paths:
+        return []
+    dirs = sorted({p.rsplit("/", 1)[0] for p in paths})
+    bases = sorted({d.rsplit("/", 1)[0] for d in dirs})
+    if t.os == "windows":
+        script = (f'(del /f /q {" ".join(chr(34) + _win(p) + chr(34) for p in paths)} 2>nul)'
+                  + "".join(f' & (rmdir "{_win(d)}" 2>nul)' for d in dirs)
+                  + "".join(f' & (dir /b "{_win(b)}" 2>nul | findstr /v /i /x /c:"MANIFEST.md" >nul'
+                            f' || (del /f /q "{_win(b)}\\MANIFEST.md" 2>nul & rmdir "{_win(b)}" 2>nul))' for b in bases)
+                  + " & exit /b 0")
+    else:
+        q = shlex.quote
+        script = ("rm -f -- " + " ".join(q(p) for p in paths)
+                  + "; for d in " + " ".join(q(d) for d in dirs) + '; do rmdir "$d" 2>/dev/null; done'
+                  + "; for b in " + " ".join(q(b) for b in bases)
+                  + '; do if [ "$(ls -A "$b" 2>/dev/null)" = "MANIFEST.md" ]; then rm -f "$b/MANIFEST.md"; rmdir "$b"; fi; done'
+                  + "; true")
+    r = _remote(cfg, t, script, run)
+    if r.returncode != 0:
+        raise RuntimeError(_explain(cfg, t, r))
+    left = _sizes(cfg, t, paths, run)
+    return [p for p in paths if _norm(t, p) in left]
 
 
 def _copy(cfg: Config, t: Target, sends: list[Send], run: Runner) -> list[tuple[str, str]]:
@@ -288,7 +332,7 @@ def distribute_target(cfg: Config, manifest: Manifest, t: Target, ledger: Ledger
             res.failed.append((s.file.name, "SHA-256 on the server does not match the manifest"
                                if have else "could not read the copied file to check it"))
             continue
-        host_rec[key(s.file)] = {"path": path(s), "cycle": manifest.cycle_id, "when": now}
+        host_rec[key(s.file)] = {"path": path(s), "cycle": manifest.cycle_id, "when": now, **file_info(s.entry)}
         res.sent.append(path(s))
     if not res.failed:  # the cycle's manifest next to the files, for whoever applies them
         mpath = cfg.stage_root / manifest.cycle_id / "MANIFEST.md"

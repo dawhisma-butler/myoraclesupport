@@ -117,17 +117,60 @@ def summary(manifest: Manifest, result: FetchResult) -> str:
     return "\n".join(lines)
 
 
-def msg_first_pass(manifest: Manifest, result: FetchResult) -> tuple[str, str]:
-    return f"{PREFIX} {manifest.cycle_id}: {_outcome(manifest, result)}", "First pass for this cycle.\n\n" + summary(manifest, result)
+def _extra(extra: str) -> str:
+    return f"\n{extra}\n" if extra else ""
 
 
-def msg_changed(manifest: Manifest, result: FetchResult, newly_verified: list[str]) -> tuple[str, str]:
+def msg_first_pass(manifest: Manifest, result: FetchResult, extra: str = "") -> tuple[str, str]:
+    return (f"{PREFIX} {manifest.cycle_id}: {_outcome(manifest, result)}",
+            "First pass for this cycle.\n\n" + summary(manifest, result) + _extra(extra))
+
+
+def msg_changed(manifest: Manifest, result: FetchResult, newly_verified: list[str], extra: str = "") -> tuple[str, str]:
     body = "Progress since the last run. Newly verified:\n" + "".join(f"  - {n}\n" for n in newly_verified) + "\n" + summary(manifest, result)
-    return f"{PREFIX} {manifest.cycle_id}: {_outcome(manifest, result)}", body
+    return f"{PREFIX} {manifest.cycle_id}: {_outcome(manifest, result)}", body + _extra(extra)
 
 
-def msg_window_closed(manifest: Manifest, result: FetchResult) -> tuple[str, str]:
-    return f"{PREFIX} {manifest.cycle_id}: {_outcome(manifest, result)} (window closed)", "Cycle window closed; final state.\n\n" + summary(manifest, result)
+def msg_window_closed(manifest: Manifest, result: FetchResult, extra: str = "") -> tuple[str, str]:
+    return (f"{PREFIX} {manifest.cycle_id}: {_outcome(manifest, result)} (window closed)",
+            "Cycle window closed; final state.\n\n" + summary(manifest, result) + _extra(extra))
+
+
+def msg_oob(alerts: list, found: list, results: list, extra: str, cycle_id: str) -> tuple[str, str]:
+    """Out-of-band email: relevant Security Alerts, bundles released between cycles, watched add-on patches."""
+    lines = []
+    if alerts:
+        lines.append("Oracle published Security Alert(s) that name software in the inventory. Security Alerts are")
+        lines.append("fixes Oracle considers too critical to wait for the next scheduled update; apply them ASAP.")
+        lines.append("")
+        for a in alerts:
+            lines.append(f"  {a.cve} ({a.version})" + (f", CVSS base score {a.score}" if a.score else ""))
+            lines.append(f"    affects: {', '.join(a.items)}")
+            lines.append(f"    {a.url}")
+        lines.append("")
+        if not found:
+            lines += ["No new bundle for these items was found on Oracle's patch service today. Read the alert's patch",
+                      "availability document; if the fix is a separate patch, have opatchbot fetch it as soon as it is",
+                      "published with:  opatchbot watch <patch number> --item <item> --note <CVE>", ""]
+    if found:
+        lines.append(f"Downloaded into {cycle_id} (distribute with: opatchbot distribute {cycle_id}):")
+        for f in found:
+            e = f.entry
+            when = e.released.date().isoformat() if e.released else "?"
+            lines.append(f"  {e.item:<16} patch {e.patch}  {e.abstract}  (released {when}; {f.why})")
+        lines.append("")
+    for m, r in results:
+        lines += [summary(m, r), ""]
+    body = "\n".join(lines) + _extra(extra)
+    if alerts:
+        subject = f"{PREFIX} URGENT Security Alert: " + ", ".join(f"{a.cve} ({', '.join(a.items)})" for a in alerts)
+    elif found:
+        subject = f"{PREFIX} out-of-band patch: " + ", ".join(f"{f.entry.item} {f.entry.patch}" for f in found)
+    else:
+        subject = f"{PREFIX} {results[0][0].cycle_id}: " + ("fetched" if all(m.all_verified() for m, _ in results) else "partial")
+    if found and any(not m.all_verified() for m, _ in results):
+        subject += " (incomplete; retried daily)"
+    return subject, body
 
 
 def msg_review(manifest: Manifest) -> tuple[str, str]:

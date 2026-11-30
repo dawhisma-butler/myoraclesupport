@@ -126,18 +126,6 @@ def test_cli_refetch_flag(svc, monkeypatch):  # noqa: F811
     assert cli.main(["run", "2026-10-CPU"], services=svc) == 0 and seen["refetch"] is False
 
 
-def test_prune_records_files_before_deleting(svc):  # noqa: F811
-    from opatchbot.run import prune
-    assert run_cycle("2026-10-CPU", svc, date(2026, 10, 21)) == 0
-    n = len(svc.client.downloads)
-    (svc.cfg.state_dir / "downloaded.json").unlink()  # upgraded server: no record yet
-    for cid in ("2026-11-CSPU", "2026-12-CSPU"):  # newer cycles so 2026-10-CPU is pruned
-        (svc.cfg.stage_root / cid).mkdir(parents=True)
-    assert "2026-10-CPU" in prune(svc, 1, apply=True)
-    assert Ledger.load(svc.cfg.state_dir).records  # recorded before the folder went
-    assert run_cycle("2026-10-CPU", svc, date(2026, 10, 22)) == 0 and len(svc.client.downloads) == n
-
-
 def test_moving_stage_root_keeps_the_record_usable(cfg, tmp_path):
     _download_in(cfg, "2026-09-CSPU")
     new_root = tmp_path / "moved"

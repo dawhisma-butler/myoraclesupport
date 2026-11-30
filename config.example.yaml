@@ -1,10 +1,12 @@
 # opatchbot configuration. deploy/install_ol.sh copies this to /opt/app/patch/config.yaml (owned by oracle).
 # The inventory below is maintained with `opatchbot add` / `opatchbot del` (see README); hand edits also work,
 # as long as each item stays on one line.
-stage_root: /opt/data/patch    # downloads: <stage_root>/<YYYY-MM-CPU|CSPU>/<area>/<item>/<file>
+stage_root: /opt/data/patch    # downloads: <stage_root>/<YYYY-MM-CPU|CSPU|OOB>/<area>/<item>/<file>
 state_dir: /opt/app/patch/state          # cycles.json, logs (state/log/opatchbot.log), run lock
 secrets_dir: /home/oracle/.mos           # session.json + token.txt (mode 0600); secrets.env lives here too
-keep_cycles: 3
+keep_bundles: 2      # prune keeps the newest N verified bundles of each item (current + previous)
+auto_prune: true     # prune the staging server after a cycle or out-of-band download is verified
+# keep_patches: [40014041]   # patch numbers prune never removes
 window_before_days: 7
 window_after_days: 14
 cpu_months: [1, 4, 7, 10]
@@ -26,6 +28,9 @@ notify:
 #              27001300090200 "PeopleSoft 9.2"
 # selector values: pt_product_dpk | pt_mw_dpk | app_release_patchset | app_update_image |
 #                  db_release_update | db_ojvm | db_jdk | opatch
+# Optional per item: oob: true|false (daily out-of-band check; default on for PeopleTools, middleware and database
+# bundles, off for application patchsets, update images and OPatch) and alert_products: [...] (Oracle product names
+# that make a Security Alert relevant; defaults by area, see README "Out-of-band patches").
 inventory:
   - {name: pt-8.61,   area: peopletools, selector: pt_product_dpk, cadence: monthly, platform_id: 233, product_id: 21917, release_id: 600000000204773, params: {file_prefix: "PEOPLETOOLS-WIN-8.61"}}
   - {name: pt-8.62,   area: peopletools, selector: pt_product_dpk, cadence: monthly, platform_id: 233, product_id: 21917, release_id: 600000000214961, params: {file_prefix: "PEOPLETOOLS-WIN-8.62"}}
@@ -60,7 +65,7 @@ inventory:
 # Linux: rsync over ssh as `user` with `ssh_key`. Windows (os: windows): scp to Windows' OpenSSH Server as the
 # target's `user` (an unprivileged account with write access to dest), checked with certutil.
 # `items` are inventory item names; * matches any characters. `local: true` is the staging server itself
-# (hardlinks, no ssh).
+# (hardlinks, no ssh). `keep: N` on a target: bundles per item kept by `prune --host` (default keep_bundles).
 distribute:
   user: oracle
   ssh_key: /home/oracle/.ssh/opatchbot_ed25519

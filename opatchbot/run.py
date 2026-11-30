@@ -11,11 +11,11 @@ from .aru import AruClient, AuthError
 from .config import Config
 from .fetch import FetchResult, fetch_manifest, write_manifest
 from .manifest import Manifest
-from .monitor import (aru_fallback_released, detect, expected_cycles, fetch_alerts_page, late_cycles,
+from .monitor import (aru_fallback_released, detect, expected_cycles, fetch_alerts_page, late_cycles,  # noqa: F401
                       parse_alerts_page,
                       third_tuesday)
 from .notify import (Notifier, summary, msg_changed, msg_first_pass, msg_heartbeat, msg_late, msg_needs_human,
-                     msg_window_closed)
+                     msg_oob, msg_window_closed)
 from .resolve import resolve_cycle
 from .state import LEGAL, CycleRecord, StateStore
 from .token import SessionExpired
@@ -32,6 +32,7 @@ class Services:
     client: AruClient
     notifier: Notifier
     page_fetch: Callable[[], str] = fetch_alerts_page
+    alert_fetch: Callable[[str], str] = fetch_alerts_page  # one Security Alert page by URL
     browser: Any = None
     token_store: Any = None
     secrets_path: Any = None
@@ -189,18 +190,19 @@ def run_cycle(cycle_id: str, svc: Services, today: date, areas: set[str] | None 
     rec.last_result = (f"{result.verified} downloaded, {result.linked} linked, {result.skipped} present, "
                        f"{result.earlier} downloaded before, {len(result.failed)} failed")
 
+    extra = _auto_prune(svc) if complete else ""
     sent_ok = True
     if closed and "window_closed" not in rec.notified:
-        sent_ok = svc.notifier.send(*msg_window_closed(manifest, result))
+        sent_ok = svc.notifier.send(*msg_window_closed(manifest, result, extra))
         if sent_ok:
             rec.notified.append("window_closed")
     elif "first_pass" not in rec.notified:
-        sent_ok = svc.notifier.send(*msg_first_pass(manifest, result))
+        sent_ok = svc.notifier.send(*msg_first_pass(manifest, result, extra))
         if sent_ok:
             rec.notified.append("first_pass")
     elif (after - before) or picks_changed:
         changed = sorted(after - before) or [f"{k}: {prev_picks.get(k)} -> {v}" for k, v in picks.items() if prev_picks.get(k) != v]
-        sent_ok = svc.notifier.send(*msg_changed(manifest, result, changed))
+        sent_ok = svc.notifier.send(*msg_changed(manifest, result, changed, extra))
     rc = EXIT[new_status]
     if not sent_ok:
         rec.last_result += "; email failed"
@@ -210,8 +212,10 @@ def run_cycle(cycle_id: str, svc: Services, today: date, areas: set[str] | None 
 
 
 def monitor_once(svc: Services, today: date) -> int:
+    html = None
     try:
-        cycles = parse_alerts_page(svc.page_fetch(), today)
+        html = svc.page_fetch()
+        cycles = parse_alerts_page(html, today)
         if not cycles:
             raise ValueError("no cycles parsed from security-alerts page")
         newly = detect(cycles, svc.store, today)
@@ -235,8 +239,8 @@ def monitor_once(svc: Services, today: date) -> int:
     worst = 0
     records = svc.store.load()
     for rec in sorted(records.values(), key=lambda r: r.scheduled):
-        if rec.status not in ("released", "partial", "failed", "fetched"):
-            continue
+        if rec.kind == "OOB" or rec.status not in ("released", "partial", "failed", "fetched"):
+            continue  # out-of-band folders are handled by oob_pass below
         window_end = rec.scheduled + timedelta(days=svc.cfg.window_after_days)
         if rec.cycle_id in newly and today > window_end:
             rec.status, rec.last_result = "failed", "missed: first seen after window closed"
@@ -254,6 +258,12 @@ def monitor_once(svc: Services, today: date) -> int:
             log.exception("%s: unexpected failure: %s", rec.cycle_id, e)
             worst = max(worst, EXIT["error"])
 
+    try:
+        worst = max(worst, oob_pass(svc, today, html=html))
+    except Exception as e:  # never let the out-of-band check stop the late-cycle check
+        log.exception("out-of-band check failed: %s", e)
+        worst = max(worst, EXIT["error"])
+
     records = svc.store.load()
     for rec in late_cycles(svc.store, today):
         if "late" not in records[rec.cycle_id].notified and svc.notifier.send(*msg_late(rec)):
@@ -263,24 +273,122 @@ def monitor_once(svc: Services, today: date) -> int:
 
 
 def heartbeat(svc: Services, today: date) -> int:
-    upcoming = sorted((r for r in svc.store.load().values() if r.scheduled >= today), key=lambda r: r.scheduled)
+    upcoming = sorted((r for r in svc.store.load().values() if r.scheduled >= today and r.kind != "OOB"),
+                      key=lambda r: r.scheduled)
     return 0 if svc.notifier.send(*msg_heartbeat(upcoming[0] if upcoming else None)) else 1
 
 
-def prune(svc: Services, keep: int, apply: bool) -> list[str]:
-    import re
+def _auto_prune(svc: Services) -> str:
+    """After a verified download: prune the staging server when auto_prune is on. Returns text for the email."""
+    if not getattr(svc.cfg, "auto_prune", False):
+        return ""
+    from .retention import prune_staging, report
+    try:
+        res = prune_staging(svc.cfg, apply=True)
+    except Exception as e:
+        log.exception("automatic prune failed: %s", e)
+        return f"Automatic prune failed: {type(e).__name__}: {e}"
+    if not res.removed and not res.folders:
+        return ""
+    log.info("pruned %d file(s), %d folder(s)", len(res.removed), len(res.folders))
+    return (f"Older bundles removed from the staging server (keep_bundles: {svc.cfg.keep_bundles}):\n"
+            + report([res], apply=True))
+
+
+def oob_pass(svc: Services, today: date, dry_run: bool = False, html: str | None = None) -> int:
+    """Out-of-band check (see oob.py): newer bundles, watched add-on patches, Security Alerts. Downloads into the
+    month's YYYY-MM-OOB folder and emails. 0 ok/nothing new, 1 incomplete, 2 needs human, 6 email failed."""
+    from . import oob
+    cfg = svc.cfg
+    alerts, alert_record = [], None
+    if html is not None:
+        try:
+            alerts, alert_record = oob.new_alerts(cfg, html, svc.alert_fetch)
+        except Exception as e:
+            log.warning("Security Alerts check failed: %s", e)
+    relevant = [a for a in alerts if a.items]
+
+    def look():
+        newer, notes = oob.find_newer(cfg, svc.client, today)
+        return newer, oob.check_watches(cfg, svc.client), notes
+
+    def download(found):
+        cid = oob.oob_cycle_id(today)
+        out = []
+        if found:
+            m = oob.stage_manifest(cfg, cid, [f.entry for f in found], today)
+            out.append((m, fetch_manifest(m, cfg, svc.client)))
+        for other in sorted({c for c, _ in oob.incomplete(cfg)} - {m.cycle_id for m, _ in out}):
+            m = Manifest.from_json(cfg.stage_root / other / "manifest.json")
+            out.append((m, fetch_manifest(m, cfg, svc.client)))
+        if any(r.auth_failed for _, r in out):
+            raise AuthError("token rejected during download")
+        return out
+
+    try:
+        try:
+            newer, watched, notes = look()
+            if dry_run:
+                return _oob_dry_run(alerts, newer, watched, notes)
+            results = download(newer + watched)
+        except AuthError as e:
+            log.warning("out-of-band check: %s; refreshing token and retrying once", e)
+            _refresh_token_or_raise(svc)
+            newer, watched, notes = look()
+            if dry_run:
+                return _oob_dry_run(alerts, newer, watched, notes)
+            results = download(newer + watched)
+    except (AuthError, SessionExpired) as e:
+        log.error("out-of-band check: %s", e)
+        svc.notifier.send(*msg_needs_human("the out-of-band check", LOGIN_HINT))
+        return EXIT["needs_human"]
+
+    found = newer + watched
     records = svc.store.load()
-    dirs = sorted((d for d in svc.cfg.stage_root.iterdir() if d.is_dir() and re.fullmatch(r"\d{4}-\d{2}-(CPU|CSPU)", d.name)),
-                  key=lambda d: d.name) if svc.cfg.stage_root.exists() else []
-    removable = [d for d in dirs if records.get(d.name) is None or records[d.name].status in ("fetched", "failed")]
-    victims = removable[:-keep] if keep else removable
-    victims = [d for d in victims if d.name != dirs[-1].name] if dirs else []
-    if apply:
-        import shutil
-        from .ledger import Ledger
-        led = Ledger.load(svc.cfg.state_dir, svc.cfg.stage_root)
-        led.seed(svc.cfg.stage_root)  # record every verified file first, so pruned files are never downloaded again
-        led.save()
-        for d in victims:
-            shutil.rmtree(d)
-    return [d.name for d in victims]
+    newly_complete = []
+    for m, r in results:
+        complete = m.all_verified()
+        rec = records.get(m.cycle_id) or CycleRecord(m.cycle_id, "OOB", today, "partial", None, today, None, None, [])
+        was = rec.status
+        rec.status = "fetched" if complete else "partial"
+        rec.last_run = datetime.now(timezone.utc)
+        rec.last_result = (f"{r.verified} downloaded, {r.linked} linked, {r.skipped} present, "
+                           f"{r.earlier} downloaded before, {len(r.failed)} failed")
+        records[m.cycle_id] = rec
+        if complete and was != "fetched":
+            newly_complete.append(m.cycle_id)
+    svc.store.save(records)
+    if watched:
+        watches = oob.load_watches(cfg)
+        done = {e.item for m, _ in results for e in m.entries if e.base and e.all_verified}
+        for f in watched:
+            bug = f.entry.item.rsplit("-", 1)[1]
+            if f.entry.item in done and bug in watches:
+                watches[bug].update(status="downloaded", patch=f.entry.patch, cycle=oob.oob_cycle_id(today),
+                                    when=datetime.now(timezone.utc).isoformat(timespec="seconds"))
+        oob.save_watches(cfg, watches)
+    complete_all = all(m.all_verified() for m, _ in results)
+    extra = _auto_prune(svc) if results and complete_all and (found or newly_complete) else ""
+    rc = 0 if complete_all else EXIT["partial"]
+    if found or relevant or newly_complete:
+        if not svc.notifier.send(*msg_oob(relevant, found, results, extra, oob.oob_cycle_id(today))):
+            return rc or EXIT["email_failed"]  # alert record not saved: the alert is reported again tomorrow
+    if alert_record is not None:
+        oob.save_alerts(cfg, alert_record)
+    return rc
+
+
+def _oob_dry_run(alerts, newer, watched, notes) -> int:
+    print("Out-of-band check (dry run: nothing downloaded):")
+    for f in newer:
+        print(f"  newer bundle   {f.entry.item:<14} patch {f.entry.patch}  {f.entry.abstract}  "
+              f"(released {f.entry.released.date()}; {f.why})")
+    for f in watched:
+        print(f"  watched add-on {f.entry.item:<14} patch {f.entry.patch}  {f.entry.abstract}  ({f.why})")
+    if not newer and not watched:
+        print("  nothing newer than what is staged")
+    for n in notes:
+        print(f"  note: {n}")
+    for a in alerts:
+        print(f"  Security Alert {a.cve} ({a.version}): " + (", ".join(a.items) if a.items else "not relevant to the inventory"))
+    return 0

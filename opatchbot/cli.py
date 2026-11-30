@@ -13,17 +13,17 @@ from . import __version__
 from .aru import AruClient, AruError, AuthError
 from .config import TYPES, ConfigError, load_config, load_secrets, parse_types
 from .notify import Notifier
-from .run import Services, heartbeat, monitor_once, prune, run_cycle
+from .run import Services, heartbeat, monitor_once, oob_pass, run_cycle
 from .state import StateStore
 from .token import BrowserSession, SessionExpired, TokenStore, fetch_token_with_relogin, make_relogin, make_token_provider
 
 DEFAULT_CONFIG = "/opt/app/patch/config.yaml"
 DEFAULT_SECRETS = "/home/oracle/.mos/secrets.env"
-LOCKED = ("monitor", "run", "fetch", "add", "del", "distribute")  # one at a time: they download or edit shared files
+LOCKED = ("monitor", "run", "fetch", "add", "del", "distribute", "prune", "oob", "watch", "unwatch")  # one at a time: they download or edit shared files
 EXIT_BUSY = 5
 
 COMMANDS = ("login", "token", "status", "monitor", "resolve", "fetch", "run", "heartbeat", "prune",
-            "add", "del", "list", "discover", "test-email", "distribute")
+            "add", "del", "list", "discover", "test-email", "distribute", "oob", "watch", "unwatch")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -65,7 +65,25 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--host", dest="hosts", default=None, metavar="HOST[,HOST]", help="only these servers")
     p.add_argument("--dry-run", action="store_true", help="show what would be copied where; connect to nothing")
     sub.add_parser("heartbeat", parents=[common], help="send the monthly alive email")
-    p = sub.add_parser("prune", parents=[common], help="remove old cycle folders beyond keep_cycles"); p.add_argument("--yes", action="store_true")
+    p = sub.add_parser("prune", parents=[common], help="remove bundles older than the newest keep_bundles of each item",
+                       description="Keeps the newest keep_bundles (default 2) verified bundles of every item and removes "
+                                   "older ones, on the staging server or (--host) on the servers they were distributed to. "
+                                   "Shows what it would remove unless --yes is given.")
+    p.add_argument("--yes", action="store_true", help="delete (default: only show what would be deleted)")
+    p.add_argument("--host", dest="hosts", default=None, metavar="HOST[,HOST]|all",
+                   help="prune these servers (all = every server in distribute.targets) instead of the staging server")
+    p = sub.add_parser("oob", parents=[common], help="out-of-band check now: newer bundles, watched patches, Security Alerts",
+                       description="What the daily monitor does between cycles: downloads bundles Oracle released since the "
+                                   "newest staged one, and watched add-on patches, into YYYY-MM-OOB; reports new Security "
+                                   "Alerts that name inventory software.")
+    p.add_argument("--dry-run", action="store_true", help="show what is newer; download nothing, send no email")
+    p = sub.add_parser("watch", parents=[common], help="download an add-on patch (bug number) as soon as Oracle publishes it",
+                       description="Examples: watch 38123456 --item ptmw-8.61 --note CVE-2026-1234 | watch (lists watches)")
+    p.add_argument("bug", nargs="?", help="patch (bug) number; omit to list watched patches")
+    p.add_argument("--item", help="inventory item the patch goes on top of (decides folder, servers and retention)")
+    p.add_argument("--note", default="", help="free text shown in emails, e.g. the CVE")
+    p = sub.add_parser("unwatch", parents=[common], help="stop watching a patch number")
+    p.add_argument("bug")
 
     p = sub.add_parser("add", parents=[common], help="add a software version to config.yaml (looks up Oracle ids once)",
                        description="Examples: add DB 26ai | add PT 8.63 | add MW 8.63 | add AP HCM 9.2. Looks up the "
@@ -263,6 +281,16 @@ def _dispatch(args, svc, today) -> int:
     if args.cmd == "monitor":
         return monitor_once(svc, today)
     areas = items = None
+    if args.cmd in ("resolve", "fetch", "run", "distribute"):
+        from .state import CYCLE_ID
+        if not CYCLE_ID.fullmatch(args.cycle_id):
+            print(f"{args.cycle_id!r} is not a cycle: use YYYY-MM-CPU, YYYY-MM-CSPU (or YYYY-MM-OOB for distribute)",
+                  file=sys.stderr)
+            return 1
+        if args.cycle_id.endswith("-OOB") and args.cmd != "distribute":
+            print("out-of-band folders are filled by the daily monitor or `opatchbot oob`, not by run/fetch/resolve",
+                  file=sys.stderr)
+            return 1
     if args.cmd in ("resolve", "fetch", "run"):
         try:
             areas = parse_types(args.types)
@@ -305,10 +333,66 @@ def _dispatch(args, svc, today) -> int:
     if args.cmd == "heartbeat":
         return heartbeat(svc, today)
     if args.cmd == "prune":
-        victims = prune(svc, svc.cfg.keep_cycles, apply=args.yes)
-        print(("removed: " if args.yes else "would remove (add --yes): ") + (", ".join(victims) or "nothing"))
-        return 0
+        return prune_command(svc, args)
+    if args.cmd == "oob":
+        return oob_pass(svc, today, dry_run=args.dry_run, html=_alerts_page(svc))
+    if args.cmd in ("watch", "unwatch"):
+        return watch_command(svc, args, today)
     return 1
+
+
+def _alerts_page(svc) -> str | None:
+    try:
+        return svc.page_fetch()
+    except Exception as e:
+        print(f"note: cannot read Oracle's security-alerts page ({e}); Security Alerts not checked", file=sys.stderr)
+        return None
+
+
+def prune_command(svc, args) -> int:
+    from .retention import prune_staging, prune_targets, report
+    if args.hosts:
+        targets = svc.cfg.distribute.targets
+        hosts = None if args.hosts.strip() == "all" else {h.strip() for h in args.hosts.split(",") if h.strip()}
+        unknown = sorted((hosts or set()) - {t.host for t in targets})
+        if unknown or not targets:
+            print(f"unknown server(s): {', '.join(unknown) or args.hosts}; configured: "
+                  f"{', '.join(t.host for t in targets) or 'none'}", file=sys.stderr)
+            return 1
+        results = prune_targets(svc.cfg, hosts, apply=args.yes)
+    else:
+        results = [prune_staging(svc.cfg, apply=args.yes)]
+    print(report(results, apply=args.yes))
+    return 0 if all(r.error is None and not r.failed for r in results) else 1
+
+
+def watch_command(svc, args, today) -> int:
+    from datetime import datetime, timezone
+    from .oob import load_watches, save_watches
+    watches = load_watches(svc.cfg)
+    if args.cmd == "unwatch":
+        if watches.pop(args.bug, None) is None:
+            print(f"{args.bug} is not watched", file=sys.stderr); return 1
+        save_watches(svc.cfg, watches)
+        print(f"no longer watching {args.bug}"); return 0
+    if not args.bug:
+        if not watches:
+            print("no watched patches"); return 0
+        for bug, w in sorted(watches.items()):
+            state = (f"downloaded {w.get('when', '')[:10]} into {w.get('cycle')}" if w.get("status") == "downloaded"
+                     else "waiting for Oracle to publish it")
+            print(f"{bug:<10} {w.get('item', ''):<12} {state}" + (f"  ({w['note']})" if w.get("note") else ""))
+        return 0
+    if not args.bug.isdigit():
+        print("the patch number must be digits, e.g. 38123456", file=sys.stderr); return 1
+    items = {i.name for i in svc.cfg.inventory}
+    if args.item not in items:
+        print(f"--item is required and must be one of: {', '.join(sorted(items))}", file=sys.stderr); return 1
+    watches[args.bug] = {"item": args.item, "note": args.note, "added": today.isoformat(), "status": "waiting"}
+    save_watches(svc.cfg, watches)
+    print(f"watching {args.bug} for {args.item}; the daily monitor (or `opatchbot oob`) downloads it into this "
+          f"month's out-of-band folder as soon as Oracle publishes it")
+    return 0
 
 
 if __name__ == "__main__":

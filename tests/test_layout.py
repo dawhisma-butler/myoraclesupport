@@ -74,7 +74,7 @@ def test_tab_in_config_gives_a_short_fix(tmp_path, monkeypatch, capsys):
     p.write_text(p.read_text().replace("  mode: smtp                      #", "  mode: smtp\t#"))
     assert cli.main(["--config", str(p), "list"]) == 1
     err = capsys.readouterr().err
-    assert err.startswith("config error: ") and "TAB characters (line 14)" in err and "sed -i" in err
+    assert err.startswith("config error: ") and "TAB characters (line 16)" in err and "sed -i" in err
     assert "Traceback" not in err
 
 

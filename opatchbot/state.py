@@ -2,9 +2,14 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime
 from pathlib import Path
+
+# Cycle ids and stage folder names: scheduled cycles (CPU quarterly, CSPU monthly) and OOB, the month's folder for
+# out-of-band downloads (Security Alerts, bundles Oracle releases between cycles, watched add-on patches).
+CYCLE_ID = re.compile(r"\d{4}-\d{2}-(CPU|CSPU|OOB)")
 
 LEGAL = {
     ("scheduled", "released"), ("released", "partial"), ("released", "fetched"), ("released", "failed"),

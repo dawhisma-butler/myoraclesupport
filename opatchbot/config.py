@@ -13,6 +13,7 @@ SELECTORS = {
     "pt_product_dpk", "pt_mw_dpk", "app_release_patchset", "app_update_image",
     "db_release_update", "db_ojvm", "db_jdk", "opatch",
 }
+OOB_DEFAULT_ON = {"pt_product_dpk", "pt_mw_dpk", "db_release_update", "db_ojvm", "db_jdk"}
 CADENCES = {"quarterly", "monthly"}
 # Patch type codes used on the command line (--type, add, del) and the inventory area each one covers.
 TYPES = {"DB": "database", "MW": "middleware", "PT": "peopletools", "AP": "apps"}
@@ -43,6 +44,16 @@ class InventoryItem:
     product_id: int | None
     release_id: int | None
     params: dict[str, Any] = field(default_factory=dict)
+    # daily out-of-band check (download a newer bundle as soon as Oracle releases it). None = the default for the
+    # selector: on for PeopleTools, middleware and database bundles; off for application patchsets (weekly), PUM
+    # images and OPatch, which wait for the next cycle.
+    oob: bool | None = None
+    # Oracle product names that make a Security Alert relevant to this item (default by area, see oob.py)
+    alert_products: list[str] | None = None
+
+    @property
+    def oob_enabled(self) -> bool:
+        return self.oob if self.oob is not None else self.selector in OOB_DEFAULT_ON
 
     def __post_init__(self) -> None:
         if self.selector not in SELECTORS:
@@ -71,6 +82,7 @@ class Target:
     os: str = "linux"              # linux (rsync over ssh) or windows (scp to Windows OpenSSH, certutil check)
     user: str | None = None        # defaults to distribute.user
     local: bool = False            # the staging server itself: copy (hardlink) locally, no ssh
+    keep: int | None = None        # bundles kept per item by `prune --host` (default: keep_bundles)
 
     def __post_init__(self) -> None:
         self.os = str(self.os).lower()
@@ -86,6 +98,8 @@ class Target:
             raise ValueError(f"{self.host}: dest must be an absolute path, got {self.dest!r}")
         if not self.items:
             raise ValueError(f"{self.host}: items is empty")
+        if self.keep is not None and int(self.keep) < 1:
+            raise ValueError(f"{self.host}: keep must be 1 or more")
 
 
 @dataclass
@@ -110,6 +124,9 @@ class Config:
     auto_login: bool = True  # re-run the unattended login when the saved session has expired
     secrets_dir: Path | None = None  # session.json + token.txt; defaults to state_dir
     distribute: DistributeConfig = field(default_factory=DistributeConfig)
+    keep_bundles: int = 2            # per item: the newest N verified bundles are kept, older ones removed by prune
+    auto_prune: bool = False         # prune the staging server after a cycle (or out-of-band download) is verified
+    keep_patches: list[str] = field(default_factory=list)  # patch numbers prune never removes
 
     @property
     def secret_dir(self) -> Path:
@@ -172,6 +189,9 @@ def _config(raw: dict, notify: NotifyConfig, inventory: list, distribute: "Distr
         auto_login=bool(raw.get("auto_login", True)),
         secrets_dir=Path(raw["secrets_dir"]) if raw.get("secrets_dir") else None,
         distribute=distribute or DistributeConfig(),
+        keep_bundles=max(1, int(raw.get("keep_bundles", 2))),
+        auto_prune=bool(raw.get("auto_prune", False)),
+        keep_patches=[str(p) for p in raw.get("keep_patches") or []],
     )
 
 

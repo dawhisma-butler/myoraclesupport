@@ -106,15 +106,6 @@ def test_monitor_late_cycle_emails_once(svc, capsys, monkeypatch):
     assert capsys.readouterr().out.count("no release detected") == 1
 
 
-def test_prune_keeps_n(svc, capsys):
-    for cid in ("2026-05-CSPU", "2026-06-CSPU", "2026-07-CPU", "2026-08-CSPU", "2026-09-CSPU"):
-        (svc.cfg.stage_root / cid).mkdir(parents=True)
-        svc.store.upsert(CycleRecord(cid, "CSPU", date(2026, 6, 16), "partial" if cid == "2026-05-CSPU" else "fetched", None, None, None, None, []))
-    assert cli.main(["prune", "--yes"], services=svc) == 0
-    kept = sorted(p.name for p in svc.cfg.stage_root.iterdir())
-    assert kept == ["2026-05-CSPU", "2026-07-CPU", "2026-08-CSPU", "2026-09-CSPU"]
-
-
 def test_status_prints_cycles(svc, capsys):
     assert cli.main(["status"], services=svc) == 0
     assert "2026-10-CPU" in capsys.readouterr().out
