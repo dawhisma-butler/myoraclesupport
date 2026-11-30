@@ -51,6 +51,9 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--item", dest="items", default=None, metavar="NAME[,NAME]",
                        help="only these inventory items, comma separated, as `opatchbot list` names them "
                             "(e.g. pt-8.61). Same rules as --type; with both, an item must match both.")
+        if name in ("fetch", "run"):
+            p.add_argument("--refetch", action="store_true",
+                           help="download again files opatchbot downloaded before whose copy is no longer on disk")
         if name == "resolve":
             p.add_argument("--email", action="store_true",
                            help="also email the patch list to notify.recipients (nothing is downloaded)")
@@ -260,7 +263,7 @@ def _dispatch(args, svc, today) -> int:
                 return 6
         return 0
     if args.cmd in ("fetch", "run"):
-        return run_cycle(args.cycle_id, svc, today, areas, items)
+        return run_cycle(args.cycle_id, svc, today, areas, items, refetch=args.refetch)
     if args.cmd == "test-email":
         from .notify import send_test_email
         to = [a.strip() for a in args.to.split(",") if a.strip()] if args.to else None

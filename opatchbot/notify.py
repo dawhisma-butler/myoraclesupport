@@ -105,7 +105,9 @@ def _outcome(manifest: Manifest, result: FetchResult) -> str:
 
 def summary(manifest: Manifest, result: FetchResult) -> str:
     lines = [f"Cycle {manifest.cycle_id} ({manifest.kind}), scheduled {manifest.scheduled.isoformat()}.",
-             f"Verified now: {result.verified}; already present: {result.skipped}; failed: {len(result.failed)}.", ""]
+             f"Downloaded now: {result.verified}; linked from earlier downloads: {result.linked}; "
+             f"already present: {result.skipped}; downloaded before (not fetched again): {result.earlier}; "
+             f"failed: {len(result.failed)}.", ""]
     if result.failed:
         lines += ["Failures:"] + [f"  - {name}: {err}" for name, err in result.failed] + [""]
     missing = [e for e in manifest.entries if e.status == "missing"]

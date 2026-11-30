@@ -23,10 +23,16 @@ class ManifestEntry:
     reason: str
     files: list[PatchFile] = field(default_factory=list)
     verified: list[str] = field(default_factory=list)
+    # files downloaded in an earlier run whose copy is gone (pruned/moved); not fetched again: {file: note}
+    earlier: dict[str, str] = field(default_factory=dict)
+
+    def has(self, name: str) -> bool:
+        """The file is in this cycle folder (verified) or was downloaded before and deliberately not refetched."""
+        return name in self.verified or name in self.earlier
 
     @property
     def all_verified(self) -> bool:
-        return self.status == "resolved" and bool(self.files) and all(f.name in self.verified for f in self.files)
+        return self.status == "resolved" and bool(self.files) and all(self.has(f.name) for f in self.files)
 
 
 @dataclass
@@ -84,10 +90,17 @@ class Manifest:
         for e in self.entries:
             status = e.status.replace("_", " ")
             if e.status == "resolved":
-                status = "verified" if e.all_verified else ("partial" if e.verified else "resolved")
+                if e.all_verified:
+                    status = "verified" if all(f.name in e.verified for f in e.files) else "downloaded before"
+                else:
+                    status = "partial" if (e.verified or e.earlier) else "resolved"
             size = sum(f.size for f in e.files)
-            lines.append("| {} | {} | {} | {} | {} | {} | {} | {}/{} | {} |".format(
+            earlier = [f.name for f in e.files if f.name in e.earlier and f.name not in e.verified]
+            counts = f"{len(e.verified)}/{len(e.files)}" + (f" (+{len(earlier)} downloaded before)" if earlier else "")
+            reason = e.reason + ("; not downloaded again: " + "; ".join(f"{n} {e.earlier[n]}" for n in earlier)
+                                 if earlier else "")
+            lines.append("| {} | {} | {} | {} | {} | {} | {} | {} | {} |".format(
                 e.item, e.area, status, e.patch or "", (e.abstract or "").replace("|", "/"),
                 e.released.date().isoformat() if e.released else "", f"{len(e.files)} ({size / 1e9:.1f} GB)" if e.files else "",
-                len(e.verified), len(e.files), e.reason.replace("|", "/")))
+                counts, reason.replace("|", "/")))
         return "\n".join(lines) + "\n"

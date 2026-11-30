@@ -17,7 +17,7 @@ Prototype scripts and the authentication findings that led here: `prototype/READ
 | sign in | `opatchbot login` | Headless Chromium signs in to login.oracle.com with `MOS_USER`/`MOS_PASS` and the authenticator code (generated from `MOS_TOTP_SEED`, or typed). Saves the session to `secrets_dir/session.json`. Run once at setup; the weekly `opatchbot-login.timer` repeats it so the session never goes stale, and with `auto_login: true` any command that needs a token signs in again by itself (once per run) if Oracle has expired the session. |
 | mint a token | `opatchbot token` | Uses the saved session to open Oracle's token page and store a 1-hour download token. Runs automatically whenever a token is needed. |
 | daily | `opatchbot monitor` | Parses https://www.oracle.com/security-alerts/, marks cycles released, runs due cycles once per day each until their window closes (even after everything visible is fetched, because Oracle adds CPU-dated patchsets for up to two weeks), emails late/needs-human notices. |
-| one cycle | `opatchbot run 2026-10-CPU [--type DB,MW,PT,AP]` | Resolve the manifest from Oracle's ARU patch services, download with resume, verify, hardlink files already staged in earlier cycles, write `MANIFEST.md`, email. With `--type`, only those patch types (see below). |
+| one cycle | `opatchbot run 2026-10-CPU [--type DB,MW,PT,AP] [--refetch]` | Resolve the manifest from Oracle's ARU patch services, download with resume, verify, write `MANIFEST.md`, email. A file downloaded before is never downloaded again: it is hardlinked from its earlier copy, or, if that copy is gone, listed as "downloaded before" (`--refetch` downloads it again). With `--type`, only those patch types (see below). |
 | what to search | `opatchbot list`, `add`, `del`, `discover` | Show and maintain the inventory (software versions) in `config.yaml`; Oracle ids are looked up once at `add` time and pinned. |
 | look | `opatchbot status` | Cycle table and token expiry. `opatchbot resolve <cycle> [--type ...] [--email]` searches and prints the manifest without downloading or changing state (writes `manifest.review.json`/`MANIFEST.review.md` only); `--email` also mails it to `notify.recipients`. |
 | housekeeping | `opatchbot prune --yes`, `opatchbot heartbeat` | Remove cycle folders beyond `keep_cycles` (never partial ones); monthly "alive" email. |
@@ -28,7 +28,7 @@ Stage layout: `<stage_root>/<YYYY-MM-CPU|CSPU>/<area>/<item>/<file>` with `MANIF
 
 | what | where |
 |---|---|
-| application home: venv, `config.yaml`, `state/` (cycles.json, `log/opatchbot.log`), `src/` checkout | `/opt/app/patch` |
+| application home: venv, `config.yaml`, `state/` (cycles.json, downloaded.json, `log/opatchbot.log`), `src/` checkout | `/opt/app/patch` |
 | downloaded patches (`stage_root`) | `/opt/data2/download/patch/<YYYY-MM-CPU\|CSPU>/<area>/<item>/` |
 | runs as | `oracle` (home `/home/oracle`) |
 | `secrets.env`, `session.json`, `token.txt` (`secrets_dir`, dir 0700, files 0600) | `/home/oracle/.mos` |
@@ -151,6 +151,13 @@ Quarterly items are reported as "not expected" in CSPU months.
 * Token lifetime is 60 minutes; the client refreshes from the saved session when < 10 minutes remain.
 * `opatchbot --today YYYY-MM-DD ...` replays a date for testing; `--notify stdout` prints emails instead of sending.
 * Re-running `opatchbot run <cycle>` is safe: verified files are skipped, partial downloads resume, and files superseded by a newer pick move to `<item>/superseded/`.
+* Nothing is downloaded twice. `state_dir/downloaded.json` records every file opatchbot has downloaded and verified
+  (file name + SHA-256, patch, first cycle, date, where the copy is). A later cycle that needs the same file gets a
+  hardlink to the copy still on disk (no transfer, no extra space). If that copy has been pruned, moved or deleted,
+  the file is not downloaded again: the manifest marks it `downloaded before` with the cycle and date, and the cycle
+  still counts as complete. To get such a file back, run `opatchbot run <cycle> --refetch` (or `fetch --refetch`).
+  The record is seeded from the existing cycle folders the first time it is needed, and `prune --yes` records every
+  verified file before deleting anything. A file whose name or SHA-256 changes is a new file and is downloaded.
 * Always run `opatchbot` through `/usr/local/bin/opatchbot` (or with `env -u LD_LIBRARY_PATH`). oracle's profile
   usually puts `$ORACLE_HOME/lib` on `LD_LIBRARY_PATH`; its older libraries (e.g. libexpat) make Python fail with
   `undefined symbol: XML_SetBillionLaughsAttackProtectionMaximumAmplification`. The systemd units unset it too.

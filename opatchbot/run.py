@@ -72,8 +72,11 @@ def carry_verified(new: Manifest, prior_path: Path) -> tuple[set[str], dict[str,
             continue
         picks[e.item] = p.patch
         if p.patch == e.patch:
-            e.verified = [n for n in p.verified if any(f.name == n for f in e.files)]
+            names = {f.name for f in e.files}
+            e.verified = [n for n in p.verified if n in names]
+            e.earlier = {n: note for n, note in p.earlier.items() if n in names and n not in e.verified}
             before.update(f"{e.item}/{n}" for n in e.verified)
+            before.update(f"{e.item}/{n}" for n in e.earlier)
     return before, picks
 
 
@@ -93,16 +96,20 @@ def _refresh_token_or_raise(svc: Services) -> None:
 
 
 def _resolve_and_fetch(svc: Services, cycle_id: str, scheduled: date, stage: Path, areas: set[str] | None = None,
-                       items: set[str] | None = None) -> tuple[Manifest, FetchResult, set[str], dict]:
+                       items: set[str] | None = None, refetch: bool = False) -> tuple[Manifest, FetchResult, set[str], dict]:
     manifest = resolve_cycle(cycle_id, scheduled, svc.cfg, svc.client, areas, items)
     before, prev_picks = carry_verified(manifest, stage / "manifest.json")
-    result = fetch_manifest(manifest, svc.cfg, svc.client, write=areas is None and items is None)
+    if refetch:  # forget "downloaded before" notes so those files are fetched again
+        for e in manifest.entries:
+            e.earlier.clear()
+    result = fetch_manifest(manifest, svc.cfg, svc.client, write=areas is None and items is None, refetch=refetch)
     if result.auth_failed:
         raise AuthError("token rejected during download")
     return manifest, result, before, prev_picks
 
 
-def run_filtered(cycle_id: str, svc: Services, areas: set[str] | None, items: set[str] | None = None) -> int:
+def run_filtered(cycle_id: str, svc: Services, areas: set[str] | None, items: set[str] | None = None,
+                 refetch: bool = False) -> int:
     """Manual `run --type ... / --item ...`: resolve and fetch only the selected items, merge them into the cycle's
     manifest.json, print a summary. Cycle status, the monitor's once-per-day marker and email are left alone,
     so a partial run never looks like a completed cycle. 0 all selected items verified, 1 not all, 2 needs
@@ -111,11 +118,11 @@ def run_filtered(cycle_id: str, svc: Services, areas: set[str] | None, items: se
     stage = svc.cfg.stage_root / cycle_id
     try:
         try:
-            manifest, result, _, _ = _resolve_and_fetch(svc, cycle_id, rec.scheduled, stage, areas, items)
+            manifest, result, _, _ = _resolve_and_fetch(svc, cycle_id, rec.scheduled, stage, areas, items, refetch)
         except AuthError as e:
             log.warning("%s: %s; refreshing token and retrying once", cycle_id, e)
             _refresh_token_or_raise(svc)
-            manifest, result, _, _ = _resolve_and_fetch(svc, cycle_id, rec.scheduled, stage, areas, items)
+            manifest, result, _, _ = _resolve_and_fetch(svc, cycle_id, rec.scheduled, stage, areas, items, refetch)
     except (AuthError, SessionExpired) as e:
         log.error("%s: %s", cycle_id, e)
         print(f"needs human: {e}\nRun: {LOGIN_HINT}")
@@ -139,20 +146,20 @@ def run_filtered(cycle_id: str, svc: Services, areas: set[str] | None, items: se
 
 
 def run_cycle(cycle_id: str, svc: Services, today: date, areas: set[str] | None = None,
-              items: set[str] | None = None) -> int:
+              items: set[str] | None = None, refetch: bool = False) -> int:
     """0 fetched, 1 partial, 2 needs human, 3 failed (window closed with gaps), 4 error, 6 email failed.
     With `areas` (--type) or `items` (--item) this is a manual partial run: see run_filtered."""
     if areas or items:
-        return run_filtered(cycle_id, svc, areas, items)
+        return run_filtered(cycle_id, svc, areas, items, refetch)
     rec = _ensure_record(svc, cycle_id)
     stage = svc.cfg.stage_root / cycle_id
     try:
         try:
-            manifest, result, before, prev_picks = _resolve_and_fetch(svc, cycle_id, rec.scheduled, stage)
+            manifest, result, before, prev_picks = _resolve_and_fetch(svc, cycle_id, rec.scheduled, stage, refetch=refetch)
         except AuthError as e:
             log.warning("%s: %s; refreshing token and retrying once", cycle_id, e)
             _refresh_token_or_raise(svc)
-            manifest, result, before, prev_picks = _resolve_and_fetch(svc, cycle_id, rec.scheduled, stage)
+            manifest, result, before, prev_picks = _resolve_and_fetch(svc, cycle_id, rec.scheduled, stage, refetch=refetch)
     except (AuthError, SessionExpired) as e:
         log.error("%s: %s", cycle_id, e)
         records = svc.store.load(); rec = records[cycle_id]
@@ -167,7 +174,7 @@ def run_cycle(cycle_id: str, svc: Services, today: date, areas: set[str] | None 
         svc.store.save(records)
         return EXIT["error"]
 
-    after = {f"{e.item}/{n}" for e in manifest.entries for n in e.verified}
+    after = {f"{e.item}/{n}" for e in manifest.entries for n in [*e.verified, *e.earlier]}
     picks = {e.item: e.patch for e in manifest.entries}
     picks_changed = any(prev_picks.get(k) is not None and prev_picks.get(k) != v for k, v in picks.items())
     complete = manifest.all_verified() and not any(e.status == "missing" for e in manifest.entries)
@@ -179,7 +186,8 @@ def run_cycle(cycle_id: str, svc: Services, today: date, areas: set[str] | None 
     if rec.status != new_status and (rec.status, new_status) in LEGAL:
         rec.status = new_status
     rec.last_run = datetime.now(timezone.utc)
-    rec.last_result = f"{result.verified} verified, {result.skipped} present, {len(result.failed)} failed"
+    rec.last_result = (f"{result.verified} downloaded, {result.linked} linked, {result.skipped} present, "
+                       f"{result.earlier} downloaded before, {len(result.failed)} failed")
 
     sent_ok = True
     if closed and "window_closed" not in rec.notified:
@@ -269,6 +277,10 @@ def prune(svc: Services, keep: int, apply: bool) -> list[str]:
     victims = [d for d in victims if d.name != dirs[-1].name] if dirs else []
     if apply:
         import shutil
+        from .ledger import Ledger
+        led = Ledger.load(svc.cfg.state_dir, svc.cfg.stage_root)
+        led.seed(svc.cfg.stage_root)  # record every verified file first, so pruned files are never downloaded again
+        led.save()
         for d in victims:
             shutil.rmtree(d)
     return [d.name for d in victims]

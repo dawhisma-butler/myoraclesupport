@@ -72,7 +72,7 @@ def test_hardlinks_prior_verified_copy(cfg):
     assert find_prior_copy(cfg, "2026-10-CPU", file1()) == old
     r = fetch_manifest(manifest([entry([file1()])]), cfg, FailingClient(), parallel=1)
     new = cfg.stage_root / "2026-10-CPU" / "peopletools" / "pt-8.61" / "PEOPLETOOLS-WIN-8.61.24_1of4.zip"
-    assert r.verified == 1 and not r.failed and new.stat().st_ino == old.stat().st_ino
+    assert r.linked == 1 and r.verified == 0 and not r.failed and new.stat().st_ino == old.stat().st_ino
 
 
 def test_oversized_partial_is_discarded_before_download(cfg):
