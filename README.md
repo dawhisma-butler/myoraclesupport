@@ -139,8 +139,16 @@ One-time setup per **Linux** server, as `oracle` on the staging server:
 4. `rsync` must be installed on both servers, and `oracle` must be allowed to log in by ssh from the staging server.
 
 One-time setup per **Windows** server (Windows Server 2019 or later). No rsync on Windows: opatchbot copies with
-`scp` to Windows' OpenSSH Server and checks each file with `certutil -hashfile`. On the Windows server, in
-PowerShell as administrator:
+`scp` to Windows' OpenSSH Server and checks each file with `certutil -hashfile`. `deploy/setup_windows_target.ps1`
+does all of it in one go (safe to re-run), in PowerShell as administrator on the Windows server:
+
+```powershell
+.\setup_windows_target.ps1 -StagingIP <staging IP> -PublicKey '<the line from ~/.ssh/opatchbot_ed25519.pub>'
+```
+
+It installs and starts sshd, limits port 22 to the staging server, creates the unprivileged `opatchbot` account,
+creates `E:\patch` with Modify for it, and installs the key (with `from="<staging IP>"`) in the account's profile.
+`-UserName` and `-PatchDir` change the defaults. The same steps by hand:
 
 1. `Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0`, then
    `Start-Service sshd; Set-Service -Name sshd -StartupType Automatic`.
