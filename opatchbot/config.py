@@ -62,6 +62,34 @@ class NotifyConfig:
 
 
 @dataclass
+class Target:
+    """One server that receives patch files (`opatchbot distribute`)."""
+    host: str
+    dest: str                      # base folder on the server, e.g. /opt/data/patch
+    items: list[str]               # inventory item names or patterns, e.g. [db19-*]
+    os: str = "linux"
+    user: str | None = None        # defaults to distribute.user
+    local: bool = False            # the staging server itself: copy (hardlink) locally, no ssh
+
+    def __post_init__(self) -> None:
+        if self.os != "linux":
+            raise ValueError(f"{self.host}: os {self.os!r} is not supported yet (linux only)")
+        if not self.dest.startswith("/"):
+            raise ValueError(f"{self.host}: dest must be an absolute path, got {self.dest!r}")
+        if not self.items:
+            raise ValueError(f"{self.host}: items is empty")
+
+
+@dataclass
+class DistributeConfig:
+    targets: list[Target] = field(default_factory=list)
+    user: str = "oracle"
+    ssh_key: str | None = None     # e.g. /home/oracle/.ssh/opatchbot_ed25519
+    dir_format: str = "{mon}{yy}"  # cycle folder name on the servers: Nov26 (fields: mon yy yyyy mm kind cycle)
+    connect_timeout: int = 20
+
+
+@dataclass
 class Config:
     stage_root: Path
     state_dir: Path
@@ -73,6 +101,7 @@ class Config:
     cpu_months: tuple[int, ...] = (1, 4, 7, 10)
     auto_login: bool = True  # re-run the unattended login when the saved session has expired
     secrets_dir: Path | None = None  # session.json + token.txt; defaults to state_dir
+    distribute: DistributeConfig = field(default_factory=DistributeConfig)
 
     @property
     def secret_dir(self) -> Path:
@@ -110,14 +139,17 @@ def load_config(path: Path) -> Config:
     try:
         notify = NotifyConfig(**raw["notify"])
         inventory = [InventoryItem(**item) for item in raw.get("inventory", [])]
+        dist = dict(raw.get("distribute") or {})
+        dist["targets"] = [Target(**t) for t in dist.get("targets") or []]
+        distribute = DistributeConfig(**dist)
     except KeyError as e:
         raise ConfigError(f"{path}: missing setting {e}") from e
     except (TypeError, ValueError) as e:
         raise ConfigError(f"{path}: {e}") from e
-    return _config(raw, notify, inventory)
+    return _config(raw, notify, inventory, distribute)
 
 
-def _config(raw: dict, notify: NotifyConfig, inventory: list) -> Config:
+def _config(raw: dict, notify: NotifyConfig, inventory: list, distribute: "DistributeConfig | None" = None) -> Config:
     if "stage_root" not in raw or "state_dir" not in raw:
         raise ConfigError("config.yaml needs stage_root and state_dir")
     return Config(
@@ -131,6 +163,7 @@ def _config(raw: dict, notify: NotifyConfig, inventory: list) -> Config:
         cpu_months=tuple(raw.get("cpu_months", (1, 4, 7, 10))),
         auto_login=bool(raw.get("auto_login", True)),
         secrets_dir=Path(raw["secrets_dir"]) if raw.get("secrets_dir") else None,
+        distribute=distribute or DistributeConfig(),
     )
 
 

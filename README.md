@@ -20,6 +20,7 @@ Prototype scripts and the authentication findings that led here: `prototype/READ
 | one cycle | `opatchbot run 2026-10-CPU [--type DB,MW,PT,AP] [--refetch]` | Resolve the manifest from Oracle's ARU patch services, download with resume, verify, write `MANIFEST.md`, email. A file downloaded before is never downloaded again: it is hardlinked from its earlier copy, or, if that copy is gone, listed as "downloaded before" (`--refetch` downloads it again). With `--type`, only those patch types (see below). |
 | what to search | `opatchbot list`, `add`, `del`, `discover` | Show and maintain the inventory (software versions) in `config.yaml`; Oracle ids are looked up once at `add` time and pinned. |
 | look | `opatchbot status` | Cycle table and token expiry. `opatchbot resolve <cycle> [--type ...] [--email]` searches and prints the manifest without downloading or changing state (writes `manifest.review.json`/`MANIFEST.review.md` only); `--email` also mails it to `notify.recipients`. |
+| distribute | `opatchbot distribute 2026-11-CSPU [--host ...] [--dry-run]` | Copy each server's items (from `distribute.targets` in `config.yaml`) to `<dest>/Nov26/<item>/` with rsync over ssh, check every file's SHA-256 on the server, record what each server has. See "Distributing to servers". |
 | housekeeping | `opatchbot prune --yes`, `opatchbot heartbeat` | Remove cycle folders beyond `keep_cycles` (never partial ones); monthly "alive" email. |
 
 Stage layout: `<stage_root>/<YYYY-MM-CPU|CSPU>/<area>/<item>/<file>` with `MANIFEST.md` and `manifest.json` per cycle.
@@ -29,7 +30,7 @@ Stage layout: `<stage_root>/<YYYY-MM-CPU|CSPU>/<area>/<item>/<file>` with `MANIF
 | what | where |
 |---|---|
 | application home: venv, `config.yaml`, `state/` (cycles.json, downloaded.json, `log/opatchbot.log`), `src/` checkout | `/opt/app/patch` |
-| downloaded patches (`stage_root`) | `/opt/data2/download/patch/<YYYY-MM-CPU\|CSPU>/<area>/<item>/` |
+| downloaded patches (`stage_root`) | `/opt/data/patch/<YYYY-MM-CPU\|CSPU>/<area>/<item>/` |
 | runs as | `oracle` (home `/home/oracle`) |
 | `secrets.env`, `session.json`, `token.txt` (`secrets_dir`, dir 0700, files 0600) | `/home/oracle/.mos` |
 | headless Chromium (no desktop, no display) | `/home/oracle/.cache/ms-playwright` |
@@ -104,6 +105,42 @@ finds nothing now, it is flagged; with `--yes` (scripts) that refuses unless `--
 (`config.yaml.bak-YYYYmmdd-HHMMSS`), check the result loads, and replace the file atomically. Hand edits work too,
 as long as each inventory item stays on one line.
 
+## Distributing to servers
+
+`opatchbot distribute <cycle>` copies a downloaded cycle to the servers listed under `distribute.targets` in
+`config.yaml`. Each server gets only its items, in `<dest>/<Nov26>/<item>/<file>` (folder name from
+`dir_format`), plus the cycle's `MANIFEST.md`. Every copied file is checked against the manifest's SHA-256 on the
+server. `state_dir/distributed.json` records what each server has, so a re-run copies only missing or changed files
+and does not re-hash files already verified there. Files are staged only; nothing is applied.
+
+```yaml
+distribute:
+  user: oracle
+  ssh_key: /home/oracle/.ssh/opatchbot_ed25519
+  dir_format: "{mon}{yy}"     # Nov26
+  targets:
+    - {host: psfn-prd-db,  dest: /opt/data/patch, items: [db19-*]}
+    - {host: pscs-dev-db1, dest: /opt/data/patch, items: [db21-*], local: true}   # the staging server: hardlinks
+```
+
+```bash
+opatchbot distribute 2026-11-CSPU --dry-run          # what goes where; connects to nothing
+opatchbot distribute 2026-11-CSPU --host psfn-prd-db # one server
+opatchbot distribute 2026-11-CSPU                    # every server
+```
+
+One-time setup per Linux server, as `oracle` on the staging server:
+
+1. `ssh-keygen -t ed25519 -f ~/.ssh/opatchbot_ed25519 -N "" -C "opatchbot key from pscs-dev-db1"` (once).
+2. `ssh-copy-id -i ~/.ssh/opatchbot_ed25519.pub oracle@<server>`; optionally prefix that line in the server's
+   `~/.ssh/authorized_keys` with `from="<staging server IP>"`.
+3. `ssh -i ~/.ssh/opatchbot_ed25519 oracle@<server> true` once, to accept the host key.
+4. `rsync` must be installed on both servers, and `oracle` must be allowed to log in by ssh from the staging server.
+
+Exit 0 when every server has every file verified, 1 otherwise. One unreachable server does not stop the others;
+the report names the cause (key not accepted, host key unknown, port 22 blocked, rsync missing). Items not shipped
+this cycle (e.g. quarterly database items in a CSPU month) are listed as notes. Windows servers are not supported yet.
+
 ## Testing email
 
 ```bash
@@ -144,6 +181,9 @@ Quarterly items are reported as "not expected" in CSPU months.
 
 ## Operations
 
+* Moving the stage folder: stop the timers, move the folder, set `stage_root` in `config.yaml`, start the timers.
+  Cycle manifests hold no paths and `downloaded.json` stores them relative to `stage_root` (older absolute entries
+  are found in the new location), so nothing else changes. `distributed.json` holds paths on the receiving servers.
 * Logs: `state_dir/log/opatchbot.log` (`/opt/app/patch/state/log/opatchbot.log`, rotating). Never contains tokens or passwords.
 * If Chromium will not start on the server, run `opatchbot login` on a workstation with the same `secrets.env`
   and copy `session.json` to `/home/oracle/.mos/` (owner oracle, mode 0600); `token`, `monitor` and `run` only need

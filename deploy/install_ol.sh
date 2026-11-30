@@ -6,14 +6,14 @@
 #
 # Layout (override with the variables below):
 #   /opt/app/patch              app home: venv/, config.yaml, state/ (cycles.json, log/), src/
-#   /opt/data2/download/patch   downloaded patches (stage_root)
+#   /opt/data/patch   downloaded patches (stage_root)
 #   /home/oracle/.mos           secrets.env, session.json, token.txt (0700 dir, 0600 files)
 #   runs as user oracle; Chromium (headless, no desktop) under /home/oracle/.cache/ms-playwright
 #   /usr/local/bin/opatchbot: wrapper that clears LD_LIBRARY_PATH (Oracle home libraries break Python)
 set -euo pipefail
 APP_USER="${APP_USER:-oracle}"
 APP_HOME="${APP_HOME:-/opt/app/patch}"
-STAGE="${STAGE:-/opt/data2/download/patch}"
+STAGE="${STAGE:-/opt/data/patch}"
 SECRETS_DIR="${SECRETS_DIR:-/home/oracle/.mos}"
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 

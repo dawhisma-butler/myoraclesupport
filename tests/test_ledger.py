@@ -25,7 +25,7 @@ def test_download_is_recorded(cfg):
     rec = json.loads((cfg.state_dir / "downloaded.json").read_text())
     (k, v), = rec.items()
     assert v["file"] == file1().name and v["patch"] == "40014041" and v["cycle"] == "2026-09-CSPU"
-    assert v["path"].endswith("2026-09-CSPU/peopletools/pt-8.61/" + file1().name)
+    assert v["path"] == "2026-09-CSPU/peopletools/pt-8.61/" + file1().name  # relative to stage_root
 
 
 def test_not_downloaded_again_after_folder_is_removed(cfg):
@@ -136,3 +136,34 @@ def test_prune_records_files_before_deleting(svc):  # noqa: F811
     assert "2026-10-CPU" in prune(svc, 1, apply=True)
     assert Ledger.load(svc.cfg.state_dir).records  # recorded before the folder went
     assert run_cycle("2026-10-CPU", svc, date(2026, 10, 22)) == 0 and len(svc.client.downloads) == n
+
+
+def test_moving_stage_root_keeps_the_record_usable(cfg, tmp_path):
+    _download_in(cfg, "2026-09-CSPU")
+    new_root = tmp_path / "moved"
+    shutil.move(str(cfg.stage_root), str(new_root))  # e.g. /opt/data2/download/patch -> /opt/data2/patch
+    cfg.stage_root = new_root
+    c = OkClient()
+    r = fetch_manifest(manifest([entry([file1()])], "2026-10-CPU"), cfg, c, parallel=1)
+    assert c.calls == [] and r.linked == 1
+
+
+def test_old_absolute_paths_still_work(cfg):
+    _download_in(cfg, "2026-09-CSPU")
+    p = cfg.state_dir / "downloaded.json"
+    raw = json.loads(p.read_text())
+    for v in raw.values():
+        v["path"] = str(cfg.stage_root / v["path"])  # as written by the previous version
+    p.write_text(json.dumps(raw))
+    assert Ledger.load(cfg.state_dir, cfg.stage_root).copy_on_disk(file1()) is not None
+
+
+def test_absolute_paths_from_before_a_move_are_found_in_the_new_root(cfg, tmp_path):
+    _download_in(cfg, "2026-09-CSPU")
+    p = cfg.state_dir / "downloaded.json"
+    raw = json.loads(p.read_text())
+    for v in raw.values():
+        v["path"] = "/opt/data2/download/patch/" + v["path"]  # old version, old location
+    p.write_text(json.dumps(raw))
+    assert Ledger.load(cfg.state_dir, cfg.stage_root).copy_on_disk(file1()) == \
+        cfg.stage_root / "2026-09-CSPU" / "peopletools" / "pt-8.61" / file1().name

@@ -1,7 +1,7 @@
 # opatchbot configuration. deploy/install_ol.sh copies this to /opt/app/patch/config.yaml (owned by oracle).
 # The inventory below is maintained with `opatchbot add` / `opatchbot del` (see README); hand edits also work,
 # as long as each item stays on one line.
-stage_root: /opt/data2/download/patch    # downloads: <stage_root>/<YYYY-MM-CPU|CSPU>/<area>/<item>/<file>
+stage_root: /opt/data/patch    # downloads: <stage_root>/<YYYY-MM-CPU|CSPU>/<area>/<item>/<file>
 state_dir: /opt/app/patch/state          # cycles.json, logs (state/log/opatchbot.log), run lock
 secrets_dir: /home/oracle/.mos           # session.json + token.txt (mode 0600); secrets.env lives here too
 keep_cycles: 3
@@ -54,3 +54,18 @@ inventory:
   - {name: db21-ojvm,   area: database, selector: db_ojvm,           cadence: quarterly, platform_id: 226, product_id: 9480, release_id: 600000000153639, params: {abstract_regex: "^OJVM RELEASE UPDATE 21\\.", bundle_suffix: OJVMRU, search: {patch_type: all}}}
   - {name: db21-jdk,    area: database, selector: db_jdk,            cadence: quarterly, platform_id: 226, product_id: 9480, release_id: 600000000153639, params: {abstract_regex: "^JDK BUNDLE PATCH 21\\.", search: {patch_type: all}}}
   - {name: db21-opatch, area: database, selector: opatch,            cadence: quarterly, platform_id: 226, product_id: 9480, release_id: 600000000153639, params: {bug: 6880880, release_prefix: "21."}}
+
+# Servers that receive patch files (`opatchbot distribute <cycle>`). Each server gets its items in
+# <dest>/<Nov26>/<item>/<file> plus the cycle's MANIFEST.md, copied with rsync over ssh as `user` with `ssh_key`
+# and checked against the manifest's SHA-256 there. `items` are inventory item names; * matches any characters.
+# `local: true` is the staging server itself: hardlinks, no ssh. Windows servers are not supported yet.
+distribute:
+  user: oracle
+  ssh_key: /home/oracle/.ssh/opatchbot_ed25519
+  dir_format: "{mon}{yy}"        # cycle folder on the servers: Nov26, Dec26, Jan27 (fields: mon yy yyyy mm kind cycle)
+  targets:
+    - {host: advance-dev-db, dest: /opt/data/patch, items: [db19-*]}
+    - {host: advance-prd-db, dest: /opt/data/patch, items: [db19-*]}
+    - {host: psfn-prd-db,    dest: /opt/data/patch, items: [db19-*]}
+    - {host: pscs-prd-db1,   dest: /opt/data/patch, items: [db21-*]}
+    - {host: pscs-dev-db1,   dest: /opt/data/patch, items: [db21-*], local: true}

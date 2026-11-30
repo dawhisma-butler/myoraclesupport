@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def _cfg(tmp_path, secrets_dir=True):
     text = (ROOT / "config.example.yaml").read_text()
-    text = text.replace("/opt/data2/download/patch", str(tmp_path / "stage")).replace("/opt/app/patch/state", str(tmp_path / "state"))
+    text = text.replace("/opt/data/patch", str(tmp_path / "stage")).replace("/opt/app/patch/state", str(tmp_path / "state"))
     text = text.replace("/home/oracle/.mos", str(tmp_path / "mos")) if secrets_dir else \
         "\n".join(l for l in text.splitlines() if not l.startswith("secrets_dir:"))
     p = tmp_path / "config.yaml"; p.write_text(text)
@@ -21,7 +21,7 @@ def _cfg(tmp_path, secrets_dir=True):
 def test_example_config_points_at_server_layout():
     cfg = load_config(ROOT / "config.example.yaml")
     assert (str(cfg.stage_root), str(cfg.state_dir), str(cfg.secret_dir)) == \
-        ("/opt/data2/download/patch", "/opt/app/patch/state", "/home/oracle/.mos")
+        ("/opt/data/patch", "/opt/app/patch/state", "/home/oracle/.mos")
     assert (cli.DEFAULT_CONFIG, cli.DEFAULT_SECRETS) == ("/opt/app/patch/config.yaml", "/home/oracle/.mos/secrets.env")
 
 

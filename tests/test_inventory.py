@@ -84,7 +84,7 @@ def test_del_then_add_db19_restores_identical_lines(cfgfile, fixtures_dir):
     original = cfgfile.read_text()
     inv.apply(cfgfile, inv.plan_del(cfgfile, ["DB", "19"]))
     text = cfgfile.read_text()
-    assert "db19-" not in text and "# Database, Linux x86-64 (live discovery" in text  # notes kept
+    assert "{name: db19-" not in text and "# Database, Linux x86-64 (live discovery" in text  # notes kept
     plan = inv.plan_add(CatalogueClient(fixtures_dir), cfgfile, "DB", ["19"], TODAY)
     assert plan.missing == [] and "DATABASE RELEASE UPDATE 19.33" in plan.checks["db19-ru"]
     inv.apply(cfgfile, plan)

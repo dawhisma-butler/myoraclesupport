@@ -19,11 +19,11 @@ from .token import BrowserSession, SessionExpired, TokenStore, fetch_token_with_
 
 DEFAULT_CONFIG = "/opt/app/patch/config.yaml"
 DEFAULT_SECRETS = "/home/oracle/.mos/secrets.env"
-LOCKED = ("monitor", "run", "fetch", "add", "del")  # one at a time: they download or edit shared files
+LOCKED = ("monitor", "run", "fetch", "add", "del", "distribute")  # one at a time: they download or edit shared files
 EXIT_BUSY = 5
 
 COMMANDS = ("login", "token", "status", "monitor", "resolve", "fetch", "run", "heartbeat", "prune",
-            "add", "del", "list", "discover", "test-email")
+            "add", "del", "list", "discover", "test-email", "distribute")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -57,6 +57,13 @@ def build_parser() -> argparse.ArgumentParser:
         if name == "resolve":
             p.add_argument("--email", action="store_true",
                            help="also email the patch list to notify.recipients (nothing is downloaded)")
+    p = sub.add_parser("distribute", parents=[common],
+                       help="copy a cycle's verified files to the servers in config.yaml (distribute.targets)",
+                       description="Copies each server's items to <dest>/<Nov26>/<item>/ with rsync over ssh and checks "
+                                   "every file's SHA-256 there. Re-running sends only what is missing.")
+    p.add_argument("cycle_id")
+    p.add_argument("--host", dest="hosts", default=None, metavar="HOST[,HOST]", help="only these servers")
+    p.add_argument("--dry-run", action="store_true", help="show what would be copied where; connect to nothing")
     sub.add_parser("heartbeat", parents=[common], help="send the monthly alive email")
     p = sub.add_parser("prune", parents=[common], help="remove old cycle folders beyond keep_cycles"); p.add_argument("--yes", action="store_true")
 
@@ -140,6 +147,27 @@ def inventory_command(svc, args, today) -> int:
     if not _confirm(args, "Write these changes to config.yaml?"):
         print("no changes made"); return 1
     return _apply_plan(svc, args, plan)
+
+
+def distribute_command(svc, args) -> int:
+    from .distribute import distribute, report
+    targets = svc.cfg.distribute.targets
+    if not targets:
+        print("no servers configured: add a `distribute:` section with targets to config.yaml (see config.example.yaml)",
+              file=sys.stderr)
+        return 1
+    hosts = {h.strip() for h in args.hosts.split(",") if h.strip()} if args.hosts else None
+    unknown = sorted((hosts or set()) - {t.host for t in targets})
+    if unknown:
+        print(f"unknown server(s): {', '.join(unknown)}; configured: {', '.join(t.host for t in targets)}", file=sys.stderr)
+        return 1
+    try:
+        results = distribute(svc.cfg, args.cycle_id, hosts, dry_run=args.dry_run)
+    except FileNotFoundError as e:
+        print(e, file=sys.stderr)
+        return 1
+    print(report(args.cycle_id, results, args.dry_run))
+    return 0 if all(r.ok for r in results) else 1
 
 
 def build_services(args) -> Services:
@@ -272,6 +300,8 @@ def _dispatch(args, svc, today) -> int:
         return 0 if ok else 6
     if args.cmd in ("add", "del", "list", "discover"):
         return inventory_command(svc, args, today)
+    if args.cmd == "distribute":
+        return distribute_command(svc, args)
     if args.cmd == "heartbeat":
         return heartbeat(svc, today)
     if args.cmd == "prune":
