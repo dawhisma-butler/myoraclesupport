@@ -301,11 +301,13 @@ def oob_pass(svc: Services, today: date, dry_run: bool = False, html: str | None
     from . import oob
     cfg = svc.cfg
     alerts, alert_record = [], None
+    alert_status = "not checked (security-alerts page not read)"
     if html is not None:
         try:
-            alerts, alert_record = oob.new_alerts(cfg, html, svc.alert_fetch)
+            alerts, alert_record, alert_status = oob.new_alerts(cfg, html, svc.alert_fetch)
         except Exception as e:
             log.warning("Security Alerts check failed: %s", e)
+            alert_status = f"check failed ({e})"
     relevant = [a for a in alerts if a.items]
 
     def look():
@@ -329,14 +331,14 @@ def oob_pass(svc: Services, today: date, dry_run: bool = False, html: str | None
         try:
             newer, watched, notes = look()
             if dry_run:
-                return _oob_dry_run(alerts, newer, watched, notes)
+                return _oob_dry_run(alerts, newer, watched, notes, alert_status)
             results = download(newer + watched)
         except AuthError as e:
             log.warning("out-of-band check: %s; refreshing token and retrying once", e)
             _refresh_token_or_raise(svc)
             newer, watched, notes = look()
             if dry_run:
-                return _oob_dry_run(alerts, newer, watched, notes)
+                return _oob_dry_run(alerts, newer, watched, notes, alert_status)
             results = download(newer + watched)
     except (AuthError, SessionExpired) as e:
         log.error("out-of-band check: %s", e)
@@ -378,17 +380,20 @@ def oob_pass(svc: Services, today: date, dry_run: bool = False, html: str | None
     return rc
 
 
-def _oob_dry_run(alerts, newer, watched, notes) -> int:
+def _oob_dry_run(alerts, newer, watched, notes, alert_status="") -> int:
     print("Out-of-band check (dry run: nothing downloaded):")
     for f in newer:
         print(f"  newer bundle   {f.entry.item:<14} patch {f.entry.patch}  {f.entry.abstract}  "
               f"(released {f.entry.released.date()}; {f.why})")
+        for c in f.changes:
+            print(f"                   {c}")
     for f in watched:
         print(f"  watched add-on {f.entry.item:<14} patch {f.entry.patch}  {f.entry.abstract}  ({f.why})")
     if not newer and not watched:
         print("  nothing newer than what is staged")
     for n in notes:
         print(f"  note: {n}")
+    print(f"  Security Alerts: {alert_status}")
     for a in alerts:
         print(f"  Security Alert {a.cve} ({a.version}): " + (", ".join(a.items) if a.items else "not relevant to the inventory"))
     return 0

@@ -84,6 +84,27 @@ def cycle_window_covering(item: InventoryItem, today: date, cfg: Config) -> str 
 class Found:
     entry: ManifestEntry
     why: str
+    changes: list[str] = field(default_factory=list)  # for a re-issued patch: which files differ
+
+
+def _same_file(a, b) -> bool:
+    """Same content as far as Oracle's listing tells: checksums when both sides have one, else the size."""
+    if a.sha256 and b.sha256:
+        return a.sha256.lower() == b.sha256.lower()
+    return a.size == b.size
+
+
+def file_changes(had, now) -> list[str]:
+    """How a patch's file list differs from the staged one (empty if it doesn't)."""
+    old, new = {f.name: f for f in had}, {f.name: f for f in now}
+    out = [f"new file {n} ({new[n].size:,} bytes)" for n in sorted(new.keys() - old.keys())]
+    out += [f"no longer listed: {n}" for n in sorted(old.keys() - new.keys())]
+    for n in sorted(old.keys() & new.keys()):
+        a, b = old[n], new[n]
+        if not _same_file(a, b):
+            what = "checksum" if a.sha256 and b.sha256 else "size"
+            out.append(f"{n}: {what} changed (size {a.size:,} -> {b.size:,} bytes)")
+    return out
 
 
 def find_newer(cfg: Config, client, today: date) -> tuple[list[Found], list[str]]:
@@ -103,12 +124,10 @@ def find_newer(cfg: Config, client, today: date) -> tuple[list[Found], list[str]
         e = resolve_item(item, client, Window(cur.released.date() + timedelta(days=1), today), "OOB")
         if e.status != "resolved" or e.released is None:
             continue
-        files_now = {(f.name, (f.sha256 or "").lower()) for f in e.files}
-        files_had = {(f.name, (f.sha256 or "").lower()) for f in cur.files}
         if e.patch != cur.patch and e.released > cur.released:
             found.append(Found(e, f"newer than {cur.patch} ({cur.abstract}, released {cur.released.date()})"))
-        elif e.patch == cur.patch and files_now != files_had:
-            found.append(Found(e, f"Oracle re-issued patch {cur.patch} with different files"))
+        elif e.patch == cur.patch and (changes := file_changes(cur.files, e.files)):
+            found.append(Found(e, f"Oracle re-issued patch {cur.patch} with different files", changes))
     return found, notes
 
 
@@ -197,10 +216,10 @@ def assess(alert: Alert, page: str, inventory: list[InventoryItem]) -> Alert:
     return alert
 
 
-def new_alerts(cfg: Config, html: str, fetch) -> tuple[list[Alert], dict]:
-    """Alerts that are new (or have a new revision) since the last check, assessed against the inventory, and the
-    updated {cve: version} record (saved by the caller once the email has gone). The first check records what is
-    already listed without reporting it."""
+def new_alerts(cfg: Config, html: str, fetch) -> tuple[list[Alert], dict | None, str]:
+    """Alerts that are new (or have a new revision) since the last check, assessed against the inventory, the
+    updated {cve: version} record (saved by the caller once the email has gone) and a one-line status. The first
+    check records what is already listed without reporting it."""
     p = cfg.state_dir / ALERTS_FILE
     first = not p.exists()
     try:
@@ -210,7 +229,7 @@ def new_alerts(cfg: Config, html: str, fetch) -> tuple[list[Alert], dict]:
     listed = parse_alerts(html)
     if not listed:  # page unreadable or its format changed: never record "no alerts" (tomorrow all would look new)
         log.warning("no Security Alerts found on the security-alerts page; alert check skipped")
-        return [], None
+        return [], None, "page read, but no alerts found on it (format changed?); not checked"
     record = dict(seen)
     fresh = []
     for a in listed:
@@ -223,7 +242,11 @@ def new_alerts(cfg: Config, html: str, fetch) -> tuple[list[Alert], dict]:
             log.warning("%s: alert page unreadable (%s)", a.cve, e)
             a.items = ["(page unreadable; check it)"]
             fresh.append(a)
-    return fresh, record
+    if first:
+        status = f"{len(listed)} listed on Oracle's page; first check, so they are recorded without being reported"
+    else:
+        status = f"{len(listed)} listed on Oracle's page, {len(fresh)} new or revised since the last check"
+    return fresh, record, status
 
 
 def save_alerts(cfg: Config, record: dict) -> None:

@@ -158,6 +158,7 @@ def msg_oob(alerts: list, found: list, results: list, extra: str, cycle_id: str)
             e = f.entry
             when = e.released.date().isoformat() if e.released else "?"
             lines.append(f"  {e.item:<16} patch {e.patch}  {e.abstract}  (released {when}; {f.why})")
+            lines += [f"      {c}" for c in getattr(f, "changes", [])]
         lines.append("")
     for m, r in results:
         lines += [summary(m, r), ""]

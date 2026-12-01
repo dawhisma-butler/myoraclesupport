@@ -120,6 +120,25 @@ def test_reissued_patch_with_new_files_is_found(svc):
     svc.client.patches = [pt_patch("40014041", "8.61.24", (2026, 10, 19), sha="ab" * 32)]
     newer, _ = find_newer(svc.cfg, svc.client, QUIET)
     assert len(newer) == 1 and "re-issued" in newer[0].why
+    assert newer[0].changes == [f"PEOPLETOOLS-WIN-8.61.24_{i}of2.zip: checksum changed (size {len(BODY):,} -> {len(BODY):,} bytes)"
+                                for i in (1, 2)]
+
+
+def test_reissue_details_name_added_and_dropped_files(svc, capsys):
+    p = pt_patch("40014041", "8.61.24", (2026, 10, 19))
+    p.files = [p.files[0], PatchFile("PEOPLETOOLS-WIN-8.61.24_3of3.zip", 10, "https://u/x", SHA)]
+    svc.client.patches = [p]
+    capsys.readouterr()
+    assert cli.main(["oob", "--dry-run", "--today", QUIET.isoformat()], services=svc) == 0
+    out = capsys.readouterr().out
+    assert "new file PEOPLETOOLS-WIN-8.61.24_3of3.zip (10 bytes)" in out
+    assert "no longer listed: PEOPLETOOLS-WIN-8.61.24_2of2.zip" in out
+
+
+def test_a_missing_checksum_alone_is_not_a_reissue(svc):
+    svc.client.patches = [pt_patch("40014041", "8.61.24", (2026, 10, 19), sha=None)]
+    newer, _ = find_newer(svc.cfg, svc.client, QUIET)
+    assert newer == []
 
 
 def test_application_patchsets_are_off_by_default():
@@ -213,6 +232,7 @@ def test_dry_run_downloads_nothing(svc, capsys):
     assert cli.main(["oob", "--dry-run", "--today", QUIET.isoformat()], services=svc) == 0
     out = capsys.readouterr().out
     assert "newer bundle   pt-8.61" in out and "40100001" in out
+    assert "Security Alerts: 2 listed on Oracle's page; first check" in out
     assert not (svc.cfg.stage_root / "2026-12-OOB").exists() and not (svc.cfg.state_dir / "alerts.json").exists()
 
 
@@ -242,3 +262,19 @@ def test_cli_run_oob_refused(svc, capsys):
     assert cli.main(["run", "2026-12-OOB"], services=svc) == 1
     assert "out-of-band folders" in capsys.readouterr().err
     assert cli.main(["run", "Dec26"], services=svc) == 1
+
+
+def test_dry_run_says_when_alerts_were_not_checked(svc, capsys):
+    def refuse():
+        raise RuntimeError("403")
+    svc.page_fetch = refuse
+    capsys.readouterr()
+    assert cli.main(["oob", "--dry-run", "--today", QUIET.isoformat()], services=svc) == 0
+    assert "Security Alerts: not checked" in capsys.readouterr().out
+
+
+def test_dry_run_counts_new_alerts_after_the_first_check(svc, capsys):
+    oob_pass(svc, QUIET, html=ALERTS)
+    capsys.readouterr()
+    assert cli.main(["oob", "--dry-run", "--today", QUIET.isoformat()], services=svc) == 0
+    assert "Security Alerts: 2 listed on Oracle's page, 0 new or revised since the last check" in capsys.readouterr().out
