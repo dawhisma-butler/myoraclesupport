@@ -66,3 +66,26 @@ def test_aru_fallback_accepts_dpk_released_just_before_the_date(fixtures_dir):
     assert aru_fallback_released(client, date(2026, 10, 20), [pt]) is True
     assert aru_fallback_released(client, date(2026, 10, 20), [pt], days_before=0) is False
     assert aru_fallback_released(client, date(2026, 12, 15), [pt]) is False  # nothing that new yet
+
+
+def test_page_fetcher_falls_back_to_headless_chromium():
+    import requests
+    from opatchbot.monitor import page_fetcher
+    calls = []
+
+    def blocked(url):
+        calls.append(("http", url))
+        raise requests.HTTPError("403 Client Error: Forbidden for url: " + url)
+
+    class Browser:
+        def fetch_page(self, url):
+            calls.append(("browser", url)); return "<html>ok</html>"
+
+    fetch = page_fetcher(Browser(), get=blocked)
+    assert fetch("https://www.oracle.com/security-alerts/") == "<html>ok</html>"
+    assert fetch("https://www.oracle.com/security-alerts/alert-cve-2026-1.html") == "<html>ok</html>"
+    assert [c[0] for c in calls] == ["http", "browser", "browser"]  # after one 403, straight to the browser
+
+    with __import__("pytest").raises(requests.HTTPError):
+        page_fetcher(None, get=blocked)("https://www.oracle.com/security-alerts/")
+    assert page_fetcher(Browser(), get=lambda u: "<html>direct</html>")("u") == "<html>direct</html>"

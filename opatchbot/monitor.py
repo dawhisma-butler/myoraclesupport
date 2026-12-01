@@ -43,6 +43,25 @@ def fetch_alerts_page(url: str = ALERTS_URL) -> str:
     return r.text
 
 
+def page_fetcher(browser=None, get=fetch_alerts_page):
+    """fetch(url) for oracle.com pages: a plain HTTP request first; if Oracle's web filter refuses it (403 and
+    the like, or no answer), the same page in headless Chromium (`browser.fetch_page`). After one refusal the
+    rest of the run goes straight to the browser."""
+    state = {"browser_only": False}
+
+    def fetch(url: str = ALERTS_URL) -> str:
+        if not state["browser_only"] or browser is None:
+            try:
+                return get(url)
+            except requests.RequestException as e:
+                if browser is None:
+                    raise
+                log.info("%s: %s; loading it in headless Chromium instead", url, e)
+                state["browser_only"] = True
+        return browser.fetch_page(url)
+    return fetch
+
+
 _DATE = re.compile(r"(\d{1,2}) (January|February|March|April|May|June|July|August|September|October|November|December) (\d{4})")
 _ROW = re.compile(r'href="([^"]*/(cpu|cspu)([a-z]{3})(\d{4})\.html)"', re.I)
 

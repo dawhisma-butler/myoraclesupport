@@ -204,8 +204,11 @@ def build_services(args) -> Services:
     browser = BrowserSession(cfg.secret_dir / "session.json")
     relogin = make_relogin(browser, Path(args.secrets), cfg.auto_login)
     client = AruClient(make_token_provider(token_store, browser, relogin=relogin))
+    from .monitor import ALERTS_URL, page_fetcher
+    fetch = page_fetcher(browser)  # oracle.com pages: plain HTTP, headless Chromium when Oracle answers 403
     return Services(cfg=cfg, store=store, client=client, notifier=Notifier(cfg.notify), browser=browser,
-                    token_store=token_store, secrets_path=Path(args.secrets), config_path=Path(args.config))
+                    token_store=token_store, secrets_path=Path(args.secrets), config_path=Path(args.config),
+                    page_fetch=lambda: fetch(ALERTS_URL), alert_fetch=fetch)
 
 
 def _single_instance(state_dir: Path):

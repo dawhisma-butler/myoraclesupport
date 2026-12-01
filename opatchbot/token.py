@@ -248,6 +248,29 @@ class BrowserSession:
         _write_private(self.session_file, json.dumps(state))
 
     # -- public --------------------------------------------------------------------------------
+    def fetch_page(self, url: str) -> str:
+        """HTML of a public oracle.com page (e.g. the security-alerts page), loaded in headless Chromium without
+        the saved Oracle session. Used when Oracle's web filter answers 403 to plain HTTP requests from this
+        server; the browser identifies as ordinary Chrome (not HeadlessChrome)."""
+        from playwright.sync_api import sync_playwright
+
+        ensure_usable_tmpdir()
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=self.headless)
+            try:
+                probe = browser.new_context()
+                ua = probe.new_page().evaluate("navigator.userAgent").replace("HeadlessChrome", "Chrome")
+                probe.close()
+                ctx = browser.new_context(user_agent=ua, locale="en-US")
+                ctx.set_default_timeout(self.timeout_ms)
+                page = ctx.new_page()
+                resp = page.goto(url, wait_until="domcontentloaded")
+                if resp is not None and resp.status >= 400:
+                    raise RuntimeError(f"HTTP {resp.status} from {safe_url(url)} in headless Chromium too")
+                return self._content(page)
+            finally:
+                browser.close()
+
     def fetch_token(self) -> str:
         from playwright.sync_api import sync_playwright
 
