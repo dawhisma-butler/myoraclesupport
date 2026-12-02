@@ -36,6 +36,7 @@ class Services:
     browser: Any = None
     token_store: Any = None
     secrets_path: Any = None
+    pia_run: Any = None  # runs the PeopleSoft test (piatest.run_browser); replaced in tests
     config_path: Any = None
 
 

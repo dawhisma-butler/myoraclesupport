@@ -112,6 +112,27 @@ class DistributeConfig:
 
 
 @dataclass
+class PiaEnv:
+    """A PeopleSoft environment `opatchbot test` signs in to (a dev/test system, never production data by default)."""
+    name: str
+    url: str                       # PIA sign-in page, e.g. https://cs-dev-app1.butler.edu:8443/psp/csdev/?cmd=login
+    user: str                      # operator id used for the test; its password is PIA_<NAME>_PASS in the secrets file
+    ignore_tls_errors: bool = False  # accept a certificate the server's trust store does not know (internal CA)
+
+    def __post_init__(self) -> None:
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", str(self.name)):
+            raise ValueError(f"test environment name {self.name!r}: use letters, digits, - and _")
+        if not str(self.url).startswith(("https://", "http://")):
+            raise ValueError(f"test environment {self.name}: url must start with https:// (got {self.url!r})")
+        if not self.user:
+            raise ValueError(f"test environment {self.name}: user is empty")
+
+    @property
+    def password_key(self) -> str:
+        return "PIA_" + re.sub(r"[^A-Z0-9]", "_", self.name.upper()) + "_PASS"
+
+
+@dataclass
 class Config:
     stage_root: Path
     state_dir: Path
@@ -127,6 +148,7 @@ class Config:
     keep_bundles: int = 2            # per item: the newest N verified bundles are kept, older ones removed by prune
     auto_prune: bool = False         # prune the staging server after a cycle (or out-of-band download) is verified
     keep_patches: list[str] = field(default_factory=list)  # patch numbers prune never removes
+    test_envs: list[PiaEnv] = field(default_factory=list)  # `opatchbot test` targets (config: test.environments)
 
     @property
     def secret_dir(self) -> Path:
@@ -167,11 +189,17 @@ def load_config(path: Path) -> Config:
         dist = dict(raw.get("distribute") or {})
         dist["targets"] = [Target(**t) for t in dist.get("targets") or []]
         distribute = DistributeConfig(**dist)
+        test_envs = [PiaEnv(**e) for e in (raw.get("test") or {}).get("environments") or []]
+        names = [e.name for e in test_envs]
+        if len(names) != len(set(names)):
+            raise ValueError("test.environments: each name must be unique")
     except KeyError as e:
         raise ConfigError(f"{path}: missing setting {e}") from e
     except (TypeError, ValueError) as e:
         raise ConfigError(f"{path}: {e}") from e
-    return _config(raw, notify, inventory, distribute)
+    cfg = _config(raw, notify, inventory, distribute)
+    cfg.test_envs = test_envs
+    return cfg
 
 
 def _config(raw: dict, notify: NotifyConfig, inventory: list, distribute: "DistributeConfig | None" = None) -> Config:
@@ -210,6 +238,21 @@ def load_secrets(path: Path) -> Secrets:
     if not values.get("MOS_USER") or not values.get("MOS_PASS"):
         raise ValueError(f"{path}: MOS_USER and MOS_PASS are required")
     return Secrets(values["MOS_USER"], values["MOS_PASS"], values.get("MOS_TOTP_SEED") or None)
+
+
+def read_secret(path: Path, key: str) -> str:
+    """One KEY=value from the secrets file (mode 0600), e.g. PIA_CS_DEV_PASS."""
+    path = Path(path)
+    mode = stat.S_IMODE(path.stat().st_mode)
+    if mode & 0o077:
+        raise PermissionError(f"{path} must be mode 0600 (is {oct(mode)})")
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            k, v = line.split("=", 1)
+            if k.strip() == key and v.strip():
+                return v.strip()
+    raise ValueError(f"{path}: {key} is not set")
 
 
 def cycle_kind(month: int, cfg: Config) -> str:

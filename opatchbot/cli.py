@@ -23,7 +23,7 @@ LOCKED = ("monitor", "run", "fetch", "add", "del", "distribute", "prune", "oob",
 EXIT_BUSY = 5
 
 COMMANDS = ("login", "token", "status", "monitor", "resolve", "fetch", "run", "heartbeat", "prune",
-            "add", "del", "list", "discover", "test-email", "distribute", "oob", "watch", "unwatch")
+            "add", "del", "list", "discover", "test-email", "distribute", "oob", "watch", "unwatch", "test")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -102,6 +102,12 @@ def build_parser() -> argparse.ArgumentParser:
                        description="Examples: del DB 19 | del PT 8.61 | del AP CS 9.2 | del db19-ojvm")
     p.add_argument("targets", nargs="+", metavar="TARGET", help="TYPE VERSION..., or an item name from `opatchbot list`")
     p.add_argument("--yes", action="store_true", help="do not ask for confirmation")
+    p = sub.add_parser("test", parents=[common], help="PeopleSoft smoke test: sign in to a test environment and back out",
+                       description="Opens the environment's PIA sign-in page in headless Chromium, signs in as its test "
+                                   "user (password PIA_<NAME>_PASS in the secrets file) and signs out. Screenshots are "
+                                   "kept in state_dir/test/<name>/. Environments: config.yaml test.environments.")
+    p.add_argument("env", nargs="?", help="environment name; omit to list them")
+    p.add_argument("--email", action="store_true", help="also email the result to notify.recipients")
     sub.add_parser("list", parents=[common], help="show the configured inventory")
     p = sub.add_parser("test-email", parents=[common], help="send a test email and show each SMTP step (relay check)")
     p.add_argument("--to", default=None, help="recipient(s), comma separated (default: notify.recipients)")
@@ -323,6 +329,8 @@ def _dispatch(args, svc, today) -> int:
         return 0
     if args.cmd in ("fetch", "run"):
         return run_cycle(args.cycle_id, svc, today, areas, items, refetch=args.refetch)
+    if args.cmd == "test":
+        return test_command(svc, args)
     if args.cmd == "test-email":
         from .notify import send_test_email
         to = [a.strip() for a in args.to.split(",") if a.strip()] if args.to else None
@@ -350,6 +358,38 @@ def _alerts_page(svc) -> str | None:
     except Exception as e:
         print(f"note: cannot read Oracle's security-alerts page ({e}); Security Alerts not checked", file=sys.stderr)
         return None
+
+
+def test_command(svc, args) -> int:
+    from . import piatest
+    from .config import read_secret
+    envs = {e.name: e for e in svc.cfg.test_envs}
+    if not args.env:
+        if not envs:
+            print("no test environments; add test.environments to config.yaml (see README: Testing PeopleSoft)")
+        for e in envs.values():
+            print(f"{e.name:<16} {e.user:<12} {e.url}")
+        return 0
+    env = envs.get(args.env)
+    if env is None:
+        print(f"unknown test environment {args.env!r}; configured: {', '.join(envs) or 'none'}", file=sys.stderr)
+        return 1
+    try:
+        password = read_secret(svc.secrets_path, env.password_key)
+    except (OSError, ValueError) as e:
+        print(f"secrets error: {e}. Add {env.password_key}=<password> to {svc.secrets_path} (mode 0600).",
+              file=sys.stderr)
+        return 1
+    outdir = piatest.run_dir(svc.cfg.state_dir, env)
+    run = svc.pia_run or piatest.run_browser
+    steps = run(env, password, outdir)
+    subject, body = piatest.report(env, steps, outdir)
+    print(body)
+    logging.getLogger(__name__).info("%s", subject)
+    if args.email and not svc.notifier.send(subject, body):
+        print("email failed; see the log, or run `opatchbot test-email`", file=sys.stderr)
+        return 6
+    return 0 if subject.endswith("PASS") else 1
 
 
 def prune_command(svc, args) -> int:

@@ -139,6 +139,17 @@ class TokenStore:
         return exp is None or exp - datetime.now(timezone.utc) < min_remaining
 
 
+def chrome_context(browser, **kwargs):
+    """A browser context that identifies as ordinary Chrome: web filters and PeopleSoft's browser check often
+    treat "HeadlessChrome" differently."""
+    probe = browser.new_context()
+    try:
+        ua = probe.new_page().evaluate("navigator.userAgent").replace("HeadlessChrome", "Chrome")
+    finally:
+        probe.close()
+    return browser.new_context(user_agent=ua, locale="en-US", **kwargs)
+
+
 class BrowserSession:
     def __init__(self, session_file: Path, headless: bool = True, timeout_ms: int = 45_000):
         self.session_file = Path(session_file)
@@ -258,10 +269,7 @@ class BrowserSession:
         with sync_playwright() as p:
             browser = p.chromium.launch(headless=self.headless)
             try:
-                probe = browser.new_context()
-                ua = probe.new_page().evaluate("navigator.userAgent").replace("HeadlessChrome", "Chrome")
-                probe.close()
-                ctx = browser.new_context(user_agent=ua, locale="en-US")
+                ctx = chrome_context(browser)
                 ctx.set_default_timeout(self.timeout_ms)
                 page = ctx.new_page()
                 resp = page.goto(url, wait_until="domcontentloaded")

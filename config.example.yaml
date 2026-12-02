@@ -80,3 +80,11 @@ distribute:
     - {host: cs-prd-app1,    os: windows, user: opatchbot, dest: "E:/patch", items: [pt-8.61, ptmw-8.61]}
     - {host: cs-prd-app2,    os: windows, user: opatchbot, dest: "E:/patch", items: [pt-8.61, ptmw-8.61]}
     - {host: hrfn-prd-app1,  os: windows, user: opatchbot, dest: "E:/patch", items: [pt-8.62, ptmw-8.62, hcm-9.2, fscm-9.2]}
+
+# PeopleSoft environments `opatchbot test <name>` signs in to (headless Chromium from this server). `url` is the
+# PIA sign-in page; `user` is a dedicated test operator id whose password goes in secrets.env as PIA_<NAME>_PASS
+# (name upper-cased, - becomes _: cs-dev -> PIA_CS_DEV_PASS). Use test/dev systems only.
+# ignore_tls_errors: true accepts a certificate this server does not trust (internal CA); prefer installing the CA.
+#test:
+#  environments:
+#    - {name: cs-dev, url: "https://cs-dev-app1.butler.edu:8443/psp/csdev/?cmd=login", user: OPATCHBOT_TEST}

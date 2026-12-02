@@ -249,6 +249,34 @@ Sends one message and prints each step: DNS lookup of `smtp_host`, TCP connect t
 6 otherwise. A failure at DNS means a wrong `smtp_host`; at connect, a firewall; at `RCPT TO` (e.g. 550 relaying
 denied), the relay does not accept mail from this host or sender.
 
+## Testing PeopleSoft
+
+`opatchbot test <name>` is a smoke test of a PeopleSoft environment after patching, run from this server in
+headless Chromium. It checks three things and stops at the first failure:
+
+1. **sign-in page**: the PIA sign-in page answers and shows the User ID / Password form;
+2. **sign in**: the test operator signs in and a homepage loads (PeopleSoft's message is reported if it refuses);
+3. **sign out**: `?cmd=logout` returns to the sign-in page.
+
+Setup, once per environment:
+
+```yaml
+test:
+  environments:
+    - {name: cs-dev, url: "https://cs-dev-app1.butler.edu:8443/psp/csdev/?cmd=login", user: OPATCHBOT_TEST}
+```
+
+```bash
+sudo -u oracle vi /home/oracle/.mos/secrets.env   # add PIA_CS_DEV_PASS=<password> ; keep 0600
+opatchbot test                                     # lists the environments
+opatchbot test cs-dev                              # PASS/FAIL per step; exit 0 when all pass, 1 otherwise
+opatchbot test cs-dev --email                      # also email the result
+```
+
+Use a dedicated operator id with only the access the tests need, on test/dev systems. The password is never
+printed or logged, and no screenshot is taken while it is on screen. Screenshots (the homepage, or the failing
+page) are kept in `state_dir/test/<name>/<time>/`, newest 20 runs. The browser identifies as ordinary Chrome.
+
 ## What each email means
 
 | subject | meaning | action |
