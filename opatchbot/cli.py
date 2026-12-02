@@ -103,11 +103,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("targets", nargs="+", metavar="TARGET", help="TYPE VERSION..., or an item name from `opatchbot list`")
     p.add_argument("--yes", action="store_true", help="do not ask for confirmation")
     p = sub.add_parser("test", parents=[common], help="PeopleSoft smoke test: sign in to a test environment and back out",
-                       description="Opens the environment's PIA sign-in page in headless Chromium, signs in as its test "
-                                   "user (password PIA_<NAME>_PASS in the secrets file) and signs out. Screenshots are "
-                                   "kept in state_dir/test/<name>/. Environments: config.yaml test.environments.")
+                       description="Signs in to the environment's PIA in headless Chromium as its test user (password "
+                                   "PIA_<NAME>_PASS in the secrets file), runs the checks (Process Scheduler server, "
+                                   "batch processes, Remote Call, Integration Broker gateway) and signs out. Screenshots "
+                                   "are kept in state_dir/test/<name>/. Environments: config.yaml test.environments.")
     p.add_argument("env", nargs="?", help="environment name; omit to list them")
     p.add_argument("--email", action="store_true", help="also email the result to notify.recipients")
+    p.add_argument("--only", default=None, metavar="CHECK[,CHECK]",
+                   help="run only these checks after sign-in: prcs, batch, remotecall, gateway "
+                        "(default: the environment's checks); --only none signs in and out only")
     sub.add_parser("list", parents=[common], help="show the configured inventory")
     p = sub.add_parser("test-email", parents=[common], help="send a test email and show each SMTP step (relay check)")
     p.add_argument("--to", default=None, help="recipient(s), comma separated (default: notify.recipients)")
@@ -368,7 +372,7 @@ def test_command(svc, args) -> int:
         if not envs:
             print("no test environments; add test.environments to config.yaml (see README: Testing PeopleSoft)")
         for e in envs.values():
-            print(f"{e.name:<16} {e.user:<12} {e.url}")
+            print(f"{e.name:<16} {e.user:<12} {e.url}  checks: {', '.join(e.checks) or 'sign-in only'}")
         return 0
     env = envs.get(args.env)
     if env is None:
@@ -380,13 +384,29 @@ def test_command(svc, args) -> int:
         print(f"secrets error: {e}. Add {env.password_key}=<password> to {svc.secrets_path} (mode 0600).",
               file=sys.stderr)
         return 1
+    checks = env.checks
+    if args.only:
+        from .config import PIA_CHECKS
+        checks = [] if args.only.strip().lower() == "none" else [c.strip().lower() for c in args.only.split(",") if c.strip()]
+        bad = [c for c in checks if c not in PIA_CHECKS]
+        if bad:
+            print(f"unknown check(s) {', '.join(bad)}; use {', '.join(PIA_CHECKS)} or none", file=sys.stderr)
+            return 1
     outdir = piatest.run_dir(svc.cfg.state_dir, env)
     run = svc.pia_run or piatest.run_browser
-    steps = run(env, password, outdir)
+    steps = run(env, password, outdir, checks=checks)
     subject, body = piatest.report(env, steps, outdir)
+    pdf = outdir / "report.pdf"
+    attach = []
+    if pdf.exists():
+        body += f"\nPDF report: {pdf}"
+        if pdf.stat().st_size <= piatest.MAX_ATTACH:
+            attach = [pdf]
+        else:
+            body += f" ({pdf.stat().st_size // 1_000_000} MB: too large to attach; it stays on the server)"
     print(body)
     logging.getLogger(__name__).info("%s", subject)
-    if args.email and not svc.notifier.send(subject, body):
+    if args.email and not svc.notifier.send(subject, body, attach):
         print("email failed; see the log, or run `opatchbot test-email`", file=sys.stderr)
         return 6
     return 0 if subject.endswith("PASS") else 1

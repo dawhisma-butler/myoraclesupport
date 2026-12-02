@@ -111,6 +111,9 @@ class DistributeConfig:
     connect_timeout: int = 20
 
 
+PIA_CHECKS = ("prcs", "batch", "remotecall", "gateway")  # `opatchbot test` checks after sign-in, see piatest.py
+
+
 @dataclass
 class PiaEnv:
     """A PeopleSoft environment `opatchbot test` signs in to (a dev/test system, never production data by default)."""
@@ -118,8 +121,28 @@ class PiaEnv:
     url: str                       # PIA sign-in page, e.g. https://cs-dev-app1.butler.edu:8443/psp/csdev/?cmd=login
     user: str                      # operator id used for the test; its password is PIA_<NAME>_PASS in the secrets file
     ignore_tls_errors: bool = False  # accept a certificate the server's trust store does not know (internal CA)
+    # checks run after sign-in, in this order (default: all of PIA_CHECKS)
+    checks: list[str] | None = None
+    # batch check: processes submitted from `run_control` (Schedule Process Requests); SQR, App Engine and COBOL
+    processes: list[str] = field(default_factory=lambda: ["SYSAUDIT", "AEMINITEST", "PTPDBTST"])
+    run_control: str = "OPATCHBOT"
+    batch_timeout_min: int = 15
+    content_path: str = "EMPLOYEE/SA"  # portal/node in component URLs: /psc/<site>/<content_path>/c/<component>
+    gateway_url: str | None = None     # default <scheme://host:port>/PSIGW/PeopleSoftListeningConnector
 
     def __post_init__(self) -> None:
+        if self.checks is None:
+            self.checks = list(PIA_CHECKS)
+        self.checks = [str(c).lower() for c in self.checks]
+        bad = [c for c in self.checks if c not in PIA_CHECKS]
+        if bad:
+            raise ValueError(f"test environment {self.name}: unknown check(s) {', '.join(bad)}; "
+                             f"use {', '.join(PIA_CHECKS)}")
+        self.processes = [str(x).upper() for x in self.processes]
+        self.run_control = str(self.run_control).upper()
+        self.content_path = str(self.content_path).strip("/")
+        if int(self.batch_timeout_min) < 1:
+            raise ValueError(f"test environment {self.name}: batch_timeout_min must be 1 or more")
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", str(self.name)):
             raise ValueError(f"test environment name {self.name!r}: use letters, digits, - and _")
         if not str(self.url).startswith(("https://", "http://")):

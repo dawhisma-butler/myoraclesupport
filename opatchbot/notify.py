@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 import smtplib
+from pathlib import Path
 from email.message import EmailMessage
 
 from .config import NotifyConfig
@@ -18,13 +19,20 @@ class Notifier:
     def __init__(self, cfg: NotifyConfig):
         self.cfg = cfg
 
-    def send(self, subject: str, body: str) -> bool:
+    def send(self, subject: str, body: str, attachments: list | None = None) -> bool:
+        """attachments: files (e.g. the PeopleSoft test's report.pdf) attached as they are."""
+        files = [Path(a) for a in attachments or []]
         if self.cfg.mode == "stdout":
-            print(f"=== {subject} ===\n{body}")
+            print(f"=== {subject} ===\n{body}" + "".join(f"\n[attachment: {f.name}]" for f in files))
             return True
         msg = EmailMessage()
         msg["Subject"], msg["From"], msg["To"] = subject, self.cfg.sender, ", ".join(self.cfg.recipients)
         msg.set_content(body)
+        import mimetypes
+        for f in files:
+            ctype = mimetypes.guess_type(f.name)[0] or "application/octet-stream"
+            main, sub = ctype.split("/", 1)
+            msg.add_attachment(f.read_bytes(), maintype=main, subtype=sub, filename=f.name)
         try:
             with smtplib.SMTP(self.cfg.smtp_host, self.cfg.smtp_port, timeout=30) as s:
                 s.send_message(msg)

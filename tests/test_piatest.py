@@ -8,7 +8,9 @@ import pytest
 from opatchbot import cli
 from opatchbot.config import ConfigError, PiaEnv, load_config
 from opatchbot.notify import Notifier
-from opatchbot.piatest import logout_url, report, run_dir, sign_in_test
+from opatchbot import piatest
+from opatchbot.piatest import (Step, batch_done, batch_ok, classify, comp_url, gateway_url, logout_url,
+                               parse_instances, report, run_dir, run_suite, sign_in_test)
 from opatchbot.run import Services
 from opatchbot.state import StateStore
 
@@ -158,7 +160,7 @@ def svc(tmp_path):
     secrets.write_text(f"MOS_USER=x\nMOS_PASS=y\nPIA_CS_DEV_PASS={SECRET}\n")
     os.chmod(secrets, 0o600)
     return Services(cfg=cfg, store=StateStore(cfg.state_dir), client=None, notifier=Notifier(cfg.notify),
-                    secrets_path=secrets, pia_run=lambda env, pw, out: sign_in_test(FakePia(), env, pw, out, 500))
+                    secrets_path=secrets, pia_run=lambda env, pw, out, checks=(): sign_in_test(FakePia(), env, pw, out, 500))
 
 
 def test_cli_runs_the_test_and_emails(svc, capsys):
@@ -177,6 +179,100 @@ def test_cli_lists_environments_and_explains_a_missing_password(svc, capsys):
 
 
 def test_cli_fails_when_sign_in_fails(svc, capsys):
-    svc.pia_run = lambda env, pw, out: sign_in_test(FakePia(password="other"), env, pw, out, 500)
+    svc.pia_run = lambda env, pw, out, checks=(): sign_in_test(FakePia(password="other"), env, pw, out, 500)
     assert cli.main(["test", "cs-dev"], services=svc) == 1
     assert "FAIL  sign in as PTTEST" in capsys.readouterr().out
+
+
+PUM = PiaEnv("pum", "http://pscs-pum.example.edu:8000/ps/signon.html", "PS", run_control="claude_test")
+
+
+def test_urls_from_the_sign_in_address():
+    assert comp_url(PUM, "UTILITIES.PSTESTUTIL.GBL") == \
+        "http://pscs-pum.example.edu:8000/psc/ps/EMPLOYEE/SA/c/UTILITIES.PSTESTUTIL.GBL"
+    assert comp_url(ENV, "X.Y.GBL") == "https://cs-dev-app1.example.edu:8443/psc/csdev/EMPLOYEE/SA/c/X.Y.GBL"
+    assert gateway_url(PUM) == "http://pscs-pum.example.edu:8000/PSIGW/PeopleSoftListeningConnector"
+    assert PUM.run_control == "CLAUDE_TEST" and PUM.checks == ["prcs", "batch", "remotecall", "gateway"]
+
+
+def test_process_instances_and_monitor_statuses():
+    assert parse_instances("Process Instance:103571,103572,103573") == [103571, 103572, 103573]
+    assert parse_instances("Process Instance: 42") == [42] and parse_instances("Run Control ID: X") == []
+    row = ["", "103573", "SQR Report", "SYSAUDIT", "PS", "12/02/2026 1:43:33PM", "Success", "Posted", "Details"]
+    assert classify(row) == ("Success", "Posted") and batch_ok(*classify(row))
+    assert classify(["103572", "PTPDBTST", "No Success", "N/A"]) == ("No Success", "N/A")
+    assert batch_done("Error", "N/A") and not batch_ok("Error", "N/A")
+    assert not batch_done("Success", "Posting") and not batch_done("Processing", None)
+    assert batch_ok("Success", "N/A")  # App Engine / COBOL without output
+
+
+def test_checks_run_in_order_and_a_broken_one_does_not_stop_the_rest(tmp_path, monkeypatch):
+    ran = []
+    def good(name):
+        return lambda page, env, out, t: ran.append(name) or [Step(name, True, 0.1, "ok")]
+    def broken(page, env, out, t):
+        ran.append("batch"); raise RuntimeError("dialog vanished")
+    monkeypatch.setattr(piatest, "CHECKS", {"prcs": good("prcs"), "batch": broken, "gateway": good("gateway")})
+    steps = run_suite(FakePia(), ENV, SECRET, tmp_path, 500, ["prcs", "batch", "gateway"])
+    assert ran == ["prcs", "batch", "gateway"]
+    assert [(s.name, s.ok) for s in steps][2:] == [("prcs", True), ("batch", False), ("gateway", True), ("sign out", True)]
+    assert "dialog vanished" in steps[3].detail
+    subject, body = report(ENV, steps, tmp_path)
+    assert subject.endswith("FAIL") and "5 passed, 1 failed" in body
+
+
+def test_config_rejects_unknown_checks():
+    with pytest.raises(ValueError, match="unknown check"):
+        PiaEnv("x", URL, "PS", checks=["prcs", "bip"])
+    assert PiaEnv("x", URL, "PS", checks=[]).checks == []
+
+
+def test_cli_only_picks_the_checks(svc, capsys):
+    seen = []
+    svc.pia_run = lambda env, pw, out, checks=(): seen.append(list(checks)) or sign_in_test(FakePia(), env, pw, out, 500)
+    assert cli.main(["test", "cs-dev", "--only", "gateway,prcs"], services=svc) == 0
+    assert cli.main(["test", "cs-dev", "--only", "none"], services=svc) == 0
+    assert cli.main(["test", "cs-dev"], services=svc) == 0
+    assert seen == [["gateway", "prcs"], [], ["prcs", "batch", "remotecall", "gateway"]]
+    assert cli.main(["test", "cs-dev", "--only", "bip"], services=svc) == 1
+    assert "unknown check(s) bip" in capsys.readouterr().err
+
+
+def test_report_html_lists_steps_and_shows_screens_failures_first(tmp_path):
+    for n in ("02-homepage.png", "06-remotecall.png"):
+        (tmp_path / n).write_bytes(b"png")
+    steps = [Step("sign in as PS", True, 1.2, "homepage loaded", str(tmp_path / "02-homepage.png")),
+             Step("Remote Call (COBOL)", False, 0.4, "Could not start child program PTPNTEST <x>",
+                  str(tmp_path / "06-remotecall.png")),
+             Step("sign out", True, 0.1, "back at the sign-in page")]
+    page = piatest.report_html(ENV, steps, tmp_path, datetime(2026, 12, 2, 15, 0))
+    assert "PeopleSoft post-patch test: cs-dev" in page and "2 passed, 1 failed" in page
+    assert "class=\"badge fail\"" in page and "&lt;x&gt;" in page and SECRET not in page
+    assert page.index("06-remotecall.png") < page.index("02-homepage.png")  # failures first
+
+
+def test_cli_attaches_the_pdf_report(svc, capsys):
+    def run(env, pw, out, checks=()):
+        (out / "report.pdf").write_bytes(b"%PDF-1.4")
+        return sign_in_test(FakePia(), env, pw, out, 500)
+    svc.pia_run = run
+    assert cli.main(["test", "cs-dev", "--email"], services=svc) == 0
+    out = capsys.readouterr().out
+    assert "PDF report: " in out and "[attachment: report.pdf]" in out
+
+
+def test_smtp_email_carries_the_attachment(tmp_path, monkeypatch):
+    import smtplib
+    from opatchbot.config import NotifyConfig
+    sent = []
+    class FakeSMTP:
+        def __init__(self, *a, **k): pass
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def send_message(self, msg): sent.append(msg)
+    monkeypatch.setattr(smtplib, "SMTP", FakeSMTP)
+    pdf = tmp_path / "report.pdf"
+    pdf.write_bytes(b"%PDF-1.4 test")
+    assert Notifier(NotifyConfig("h", 25, "a@b", ["c@d"])).send("s", "body", [pdf])
+    parts = [p for p in sent[0].iter_attachments()]
+    assert parts[0].get_filename() == "report.pdf" and parts[0].get_content_type() == "application/pdf"

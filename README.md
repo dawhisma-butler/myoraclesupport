@@ -252,30 +252,50 @@ denied), the relay does not accept mail from this host or sender.
 ## Testing PeopleSoft
 
 `opatchbot test <name>` is a smoke test of a PeopleSoft environment after patching, run from this server in
-headless Chromium. It checks three things and stops at the first failure:
+headless Chromium. It signs in as a test operator, runs the checks below, and signs out. A failing check is
+reported and the next one still runs; only a failed sign-in stops the test.
 
-1. **sign-in page**: the PIA sign-in page answers and shows the User ID / Password form;
-2. **sign in**: the test operator signs in and a homepage loads (PeopleSoft's message is reported if it refuses);
-3. **sign out**: `?cmd=logout` returns to the sign-in page.
+| Check | What passes | Covers |
+|---|---|---|
+| sign-in | sign-in page loads, the operator signs in, a homepage loads | WebLogic, PIA, app server |
+| `prcs` | Process Monitor > Server List shows a server `Running` | Process Scheduler domain |
+| `batch` | each process on the run control (default SYSAUDIT, AEMINITEST, PTPDBTST) is submitted and ends `Success` with output `Posted` (or `N/A`) within `batch_timeout_min` | SQR, Application Engine, COBOL, report posting |
+| `remotecall` | PeopleTools Test Utilities > Remote Call Test returns without "Could not start child program" | Tuxedo, COBOL runtime |
+| `gateway` | `/PSIGW/PeopleSoftListeningConnector` answers `Status: ACTIVE` | Integration Broker gateway |
 
-Setup, once per environment:
+Setup, once per environment (create the run control once under PeopleTools > Process Scheduler > Schedule
+Process Requests > Add a New Value; the processes need not be saved on it):
 
 ```yaml
 test:
   environments:
-    - {name: cs-dev, url: "https://cs-dev-app1.butler.edu:8443/psp/csdev/?cmd=login", user: OPATCHBOT_TEST}
+    - name: pum
+      url: "http://pscs-pum.butler.edu:8000/ps/signon.html"
+      user: PS
+      run_control: CLAUDE_TEST                         # default OPATCHBOT
+      # checks: [prcs, batch, remotecall, gateway]     # default: all, in this order
+      # processes: [SYSAUDIT, AEMINITEST, PTPDBTST]    # default: SQR, App Engine, COBOL
+      # batch_timeout_min: 15
+      # content_path: EMPLOYEE/SA                      # portal/node in /psc/<site>/<content_path>/c/... URLs
 ```
 
 ```bash
-sudo -u oracle vi /home/oracle/.mos/secrets.env   # add PIA_CS_DEV_PASS=<password> ; keep 0600
+sudo -u oracle vi /home/oracle/.mos/secrets.env   # add PIA_PUM_PASS=<password> ; keep 0600
 opatchbot test                                     # lists the environments
-opatchbot test cs-dev                              # PASS/FAIL per step; exit 0 when all pass, 1 otherwise
-opatchbot test cs-dev --email                      # also email the result
+opatchbot test pum                                 # PASS/FAIL per step; exit 0 when all pass, 1 otherwise
+opatchbot test pum --only gateway,prcs             # just these checks (--only none: sign-in only)
+opatchbot test pum --email                         # also email the result
 ```
 
-Use a dedicated operator id with only the access the tests need, on test/dev systems. The password is never
-printed or logged, and no screenshot is taken while it is on screen. Screenshots (the homepage, or the failing
-page) are kept in `state_dir/test/<name>/<time>/`, newest 20 runs. The browser identifies as ordinary Chrome.
+The batch check runs real (read-only) processes: SYSAUDIT and AEMINITEST change no data, PTPDBTST only tests the
+COBOL database connection. Pages are opened by their `/psc/` address, not through the menus. Use a dedicated
+operator id with only the access the tests need, on test/dev systems. The password is never printed or logged,
+and no screenshot is taken while it is on screen. The browser identifies as ordinary Chrome.
+
+Each run writes `report.pdf` into `state_dir/test/<name>/<time>/` (newest 20 runs kept): the overall result and a
+table of every step, then the screen behind each step (homepage, server list, submitted request, Process Monitor,
+Remote Call message, gateway), failures first. `--email` attaches it (reports over 10 MB stay on the server and the
+email gives their path).
 
 ## What each email means
 

@@ -85,6 +85,10 @@ distribute:
 # PIA sign-in page; `user` is a dedicated test operator id whose password goes in secrets.env as PIA_<NAME>_PASS
 # (name upper-cased, - becomes _: cs-dev -> PIA_CS_DEV_PASS). Use test/dev systems only.
 # ignore_tls_errors: true accepts a certificate this server does not trust (internal CA); prefer installing the CA.
+# Checks after sign-in (default all): prcs (a scheduler server Running), batch (run control's processes end Success),
+# remotecall (Test Utilities Remote Call), gateway (Integration Broker ACTIVE). See README "Testing PeopleSoft".
 #test:
 #  environments:
-#    - {name: cs-dev, url: "https://cs-dev-app1.butler.edu:8443/psp/csdev/?cmd=login", user: OPATCHBOT_TEST}
+#    - {name: pum, url: "http://pscs-pum.butler.edu:8000/ps/signon.html", user: PS, run_control: CLAUDE_TEST}
+#    - {name: cs-dev, url: "https://cs-dev-app1.butler.edu:8443/psp/csdev/?cmd=login", user: OPATCHBOT_TEST,
+#       checks: [prcs, batch, gateway], processes: [SYSAUDIT, AEMINITEST]}
