@@ -22,6 +22,7 @@ Prototype scripts and the authentication findings that led here: `prototype/READ
 | what to search | `opatchbot list`, `add`, `del`, `discover` | Show and maintain the inventory (software versions) in `config.yaml`; Oracle ids are looked up once at `add` time and pinned. |
 | look | `opatchbot status` | Cycle table and token expiry. `opatchbot resolve <cycle> [--type ...] [--email]` searches and prints the manifest without downloading or changing state (writes `manifest.review.json`/`MANIFEST.review.md` only); `--email` also mails it to `notify.recipients`. |
 | distribute | `opatchbot distribute 2026-11-CSPU [--host ...] [--dry-run]` | Copy each server's items (from `distribute.targets` in `config.yaml`) to `<dest>/Nov26/<item>/` (rsync over ssh to Linux, scp to Windows OpenSSH), check every file's SHA-256 on the server, record what each server has. See "Distributing to servers". |
+| what to apply | `opatchbot pending [--host ...] [--email]` | For each server, the newest downloaded patch of each of its items against what is installed there (`opatch lspatches`; the PeopleTools release per domain). Reads only. See "What still needs applying". |
 | housekeeping | `opatchbot prune [--host ...] [--yes]`, `opatchbot heartbeat` | Keep the newest `keep_bundles` bundles of each item and remove older ones, on the staging server or the servers (see "Removing old bundles"); monthly "alive" email. |
 
 Stage layout: `<stage_root>/<YYYY-MM-CPU|CSPU|OOB>/<area>/<item>/<file>` with `MANIFEST.md` and `manifest.json` per
@@ -173,6 +174,51 @@ Exit 0 when every server has every file verified, 1 otherwise. One unreachable s
 the report names the cause (key not accepted, host key unknown, port 22 blocked, rsync missing). Items not shipped
 this cycle (e.g. quarterly database items in a CSPU month) are listed as notes. Copies to Windows do not resume: an
 interrupted file is sent again in full on the next run.
+
+## What still needs applying
+
+`opatchbot pending` answers "what do I still have to apply, and where?" after any download, including months
+that were skipped. For each server in `distribute.targets` it takes the newest downloaded patch of each of the
+server's items, from every cycle folder and out-of-band folder, and compares it with what is installed there.
+Release Updates, OJVM, JDK bundles and PeopleTools patches are cumulative, so skipped months collapse into one
+line: the newest patch. Each line names the cycle the patch was first downloaded in, so a Release Update that a
+monthly cycle found again still points to the CPU that brought it.
+
+```bash
+opatchbot pending                       # every server
+opatchbot pending --host psfn-prd-db    # one server
+opatchbot pending --email               # also email the report to notify.recipients
+```
+
+```text
+psfn-prd-db: 3 to apply
+  APPLY       db19-opatch: 6880880 OPatch 12.2.0.1.55 for DB 19.0.0.0.0 (from 2026-10-CPU); installed: OPatch 12.2.0.1.47 (install the newer OPatch first)
+  APPLY       db19-ru: 40000001 DATABASE RELEASE UPDATE 19.33.0.0.0 (from 2026-10-CPU); installed: 19.32.0.0.260721
+  APPLY       db19-jdk: 40245318 JDK BUNDLE PATCH 19.0.0.0.261117 (from 2026-12-OOB); installed: 19.0.0.0.261023
+  ok          db19-ojvm: 40000002 OJVM RELEASE UPDATE 19.33.0.0.0 (from 2026-10-CPU); installed: 19.33.0.0.261020
+hrfn-prd-app1: 1 to apply
+  APPLY       pt-8.62 HRPRD: 40000200 PT 8.62.16 PRODUCT PATCH DPK (from 2026-12-CSPU); installed: runs 8.62.15 (install PeopleTools 8.62.16)
+  not checked ptmw-8.62: 40000300 PT-MW-DPK (from 2026-12-CSPU) (installed version not readable yet; check by hand)
+```
+
+Lines are listed in the order patches go on: OPatch, Release Update, OJVM, JDK, add-on patches. `ok` means the
+patch, or a newer one of the same kind, is installed; `not checked` means opatchbot was not told where to look
+(or cannot read that kind yet); `unknown` means it could not read the server (the reason follows).
+
+What it reads, per server in `distribute.targets` (nothing is changed on the server):
+
+* **Database servers:** add `oracle_homes`, item pattern to Oracle home. opatchbot runs `opatch lspatches` and
+  `opatch version` in each home over the same ssh access `distribute` uses (as `distribute.user`, which must own
+  the home):
+  `- {host: psfn-prd-db, dest: /opt/data/patch, items: [db19-*], oracle_homes: {db19-*: /u01/app/oracle/product/19.0.0/dbhome_1}}`
+* **Windows PeopleSoft servers:** add `domains_cfg`, the domains.cfg that setEnv.bat reads. Column 1 is the
+  domain and column 6 its PeopleTools release; each domain gets its own line, and the report says whether the new
+  `ps_home<release>` is already installed under `pt_base` (default `E:/ps/pt`), so only the switch is left:
+  `- {host: hrfn-prd-app1, os: windows, user: opatchbot, dest: "E:/patch", items: [pt-8.62, ptmw-8.62], domains_cfg: "E:/admin/domains.cfg"}`
+* **Middleware DPKs and application patchsets** are listed as `not checked`: their installed version is not
+  readable from outside yet.
+
+Exit 0 when the report was produced, 1 when a server could not be checked at all, 6 when the email failed.
 
 ## Out-of-band patches
 

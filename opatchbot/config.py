@@ -83,6 +83,10 @@ class Target:
     user: str | None = None        # defaults to distribute.user
     local: bool = False            # the staging server itself: copy (hardlink) locally, no ssh
     keep: int | None = None        # bundles kept per item by `prune --host` (default: keep_bundles)
+    # `opatchbot pending`: where to read what is installed (nothing is changed on the server)
+    oracle_homes: dict[str, str] | None = None  # item pattern -> Oracle home, e.g. {db19-*: /u01/app/oracle/product/19.0.0/dbhome_1}
+    domains_cfg: str | None = None              # Windows: the domains.cfg setEnv.bat reads, e.g. E:/admin/domains.cfg
+    pt_base: str = "E:/ps/pt"                   # Windows: folder holding ps_home<release> folders
 
     def __post_init__(self) -> None:
         self.os = str(self.os).lower()
@@ -100,6 +104,26 @@ class Target:
             raise ValueError(f"{self.host}: items is empty")
         if self.keep is not None and int(self.keep) < 1:
             raise ValueError(f"{self.host}: keep must be 1 or more")
+        if self.oracle_homes is not None:
+            if not isinstance(self.oracle_homes, dict) or not self.oracle_homes:
+                raise ValueError(f"{self.host}: oracle_homes must map item patterns to Oracle homes, "
+                                 f"e.g. {{db19-*: /u01/app/oracle/product/19.0.0/dbhome_1}}")
+            if self.os != "linux":
+                raise ValueError(f"{self.host}: oracle_homes is only supported on linux servers")
+            self.oracle_homes = {str(k): str(v).rstrip("/") for k, v in self.oracle_homes.items()}
+            bad = [v for v in self.oracle_homes.values() if not v.startswith("/")]
+            if bad:
+                raise ValueError(f"{self.host}: oracle_homes paths must be absolute, got {', '.join(bad)}")
+        for name in ("domains_cfg", "pt_base"):
+            v = getattr(self, name)
+            if v is None:
+                continue
+            v = str(v).replace("\\", "/").rstrip("/")
+            if not re.fullmatch(r"[A-Za-z]:(/[A-Za-z0-9._ -]+)+", v):
+                raise ValueError(f"{self.host}: {name} must be a drive path, e.g. E:/admin/domains.cfg, got {v!r}")
+            setattr(self, name, v)
+        if self.domains_cfg and self.os != "windows":
+            raise ValueError(f"{self.host}: domains_cfg is only supported on windows servers")
 
 
 @dataclass

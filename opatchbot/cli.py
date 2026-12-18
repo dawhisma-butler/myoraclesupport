@@ -23,7 +23,7 @@ LOCKED = ("monitor", "run", "fetch", "add", "del", "distribute", "prune", "oob",
 EXIT_BUSY = 5
 
 COMMANDS = ("login", "token", "status", "monitor", "resolve", "fetch", "run", "heartbeat", "prune",
-            "add", "del", "list", "discover", "test-email", "distribute", "oob", "watch", "unwatch", "test")
+            "add", "del", "list", "discover", "test-email", "distribute", "oob", "watch", "unwatch", "test", "pending")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -64,6 +64,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("cycle_id")
     p.add_argument("--host", dest="hosts", default=None, metavar="HOST[,HOST]", help="only these servers")
     p.add_argument("--dry-run", action="store_true", help="show what would be copied where; connect to nothing")
+    p = sub.add_parser("pending", parents=[common],
+                       help="what each server still needs: newest downloaded patches against what is installed",
+                       description="For each server in distribute.targets, compares the newest downloaded patch of each "
+                                   "of its items with what is installed there (opatch lspatches in oracle_homes; the "
+                                   "PeopleTools release per domain from domains_cfg). Reads only; changes nothing.")
+    p.add_argument("--host", dest="hosts", default=None, metavar="HOST[,HOST]", help="only these servers")
+    p.add_argument("--email", action="store_true", help="also email the report to notify.recipients")
     sub.add_parser("heartbeat", parents=[common], help="send the monthly alive email")
     p = sub.add_parser("prune", parents=[common], help="remove bundles older than the newest keep_bundles of each item",
                        description="Keeps the newest keep_bundles (default 2) verified bundles of every item and removes "
@@ -196,6 +203,27 @@ def distribute_command(svc, args) -> int:
         return 1
     print(report(args.cycle_id, results, args.dry_run))
     return 0 if all(r.ok for r in results) else 1
+
+
+def pending_command(svc, args) -> int:
+    from .pending import pending, report
+    targets = svc.cfg.distribute.targets
+    if not targets:
+        print("no servers configured: add a `distribute:` section with targets to config.yaml (see config.example.yaml)",
+              file=sys.stderr)
+        return 1
+    hosts = {h.strip() for h in args.hosts.split(",") if h.strip()} if args.hosts else None
+    unknown = sorted((hosts or set()) - {t.host for t in targets})
+    if unknown:
+        print(f"unknown server(s): {', '.join(unknown)}; configured: {', '.join(t.host for t in targets)}", file=sys.stderr)
+        return 1
+    results = pending(svc.cfg, hosts)
+    subject, body = report(results)
+    print(body, end="")
+    if args.email and not svc.notifier.send(subject, body):
+        print("email failed; see the log, or run `opatchbot test-email`", file=sys.stderr)
+        return 6
+    return 1 if any(r.error and not r.lines for r in results) else 0
 
 
 def build_services(args) -> Services:
@@ -345,6 +373,8 @@ def _dispatch(args, svc, today) -> int:
         return inventory_command(svc, args, today)
     if args.cmd == "distribute":
         return distribute_command(svc, args)
+    if args.cmd == "pending":
+        return pending_command(svc, args)
     if args.cmd == "heartbeat":
         return heartbeat(svc, today)
     if args.cmd == "prune":

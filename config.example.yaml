@@ -66,6 +66,15 @@ inventory:
 # target's `user` (an unprivileged account with write access to dest), checked with certutil.
 # `items` are inventory item names; * matches any characters. `local: true` is the staging server itself
 # (hardlinks, no ssh). `keep: N` on a target: bundles per item kept by `prune --host` (default keep_bundles).
+# `opatchbot pending` (what each server still needs) reads what is installed, changing nothing:
+#   oracle_homes: {item pattern: Oracle home}  (linux) runs opatch lspatches / opatch version there as `user`
+#   domains_cfg: E:/admin/domains.cfg          (windows) the PeopleTools release per domain (column 6), and
+#   pt_base: E:/ps/pt                          (windows, the default) which ps_home<release> folders exist
+# Example:
+#   - {host: psfn-prd-db, dest: /opt/data/patch, items: [db19-*],
+#      oracle_homes: {db19-*: /u01/app/oracle/product/19.0.0/dbhome_1}}
+#   - {host: hrfn-prd-app1, os: windows, user: opatchbot, dest: "E:/patch", items: [pt-8.62, ptmw-8.62],
+#      domains_cfg: "E:/admin/domains.cfg"}
 distribute:
   user: oracle
   ssh_key: /home/oracle/.ssh/opatchbot_ed25519
