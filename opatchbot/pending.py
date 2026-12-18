@@ -144,6 +144,7 @@ class Home:
     patches: dict[str, str] = field(default_factory=dict)  # patch number -> description
     opatch: str | None = None
     error: str | None = None
+    base_only: bool = False  # "There are no Interim patches installed": nothing applied since install
 
 
 def db_script(homes: list[str]) -> str:
@@ -177,14 +178,19 @@ def parse_db(out: str) -> dict[str, Home]:
             m = re.match(r"^(\d{6,});(.*)$", line)
             if m:
                 cur.patches[m.group(1)] = m.group(2).strip()
+            elif re.search(r"no interim patches installed", line, re.I):
+                cur.base_only = True
         else:
             m = re.match(r"OPatch Version:\s*([\d.]+)", line, re.I)
             if m:
                 cur.opatch = m.group(1)
     for name, h in homes.items():
-        if not h.patches and h.opatch is None:
-            msg = " ".join(" ".join(text.get(name, [])).split())[:200]
-            h.error = msg or "no output from opatch"
+        if not h.patches and h.opatch is None and not h.base_only:
+            first = next((ln for ln in text.get(name, []) if ln), "")
+            if "no such file" in first.lower():
+                h.error = f"{name}/OPatch/opatch not found; check oracle_homes against /etc/oratab on the server"
+            else:
+                h.error = " ".join(first.split())[:200] or "no output from opatch"
     return homes
 
 
@@ -208,7 +214,7 @@ def compare_db(a: Available, home: Home) -> Line:
         return Line(NOT_CHECKED, a.item, a.describe())
     found = [m.group(1) for d in home.patches.values() for m in [rx.search(d)] if m]
     if not found:
-        return Line(APPLY, a.item, a.describe(), "none installed")
+        return Line(APPLY, a.item, a.describe(), "none installed" if home.patches else "no patches installed (base release)")
     n = SIGNIFICANT.get(a.selector)
     have = max(found, key=lambda v: vtuple(v))
     if want and vtuple(have, n) >= vtuple(want, n):
@@ -218,7 +224,8 @@ def compare_db(a: Available, home: Home) -> Line:
 
 # -- Windows PeopleSoft servers ----------------------------------------------------------------------------
 def win_script(t: Target) -> str:
-    return (f'(type "{_win(t.domains_cfg)}") & echo @@HOMES & (dir /b /ad "{_win(t.pt_base)}\\ps_home*" 2>nul)'
+    # echo. first: a domains.cfg without a final line break would otherwise swallow the marker
+    return (f'(type "{_win(t.domains_cfg)}") & echo. & echo @@HOMES & (dir /b /ad "{_win(t.pt_base)}\\ps_home*" 2>nul)'
             " & exit /b 0")
 
 
@@ -229,7 +236,11 @@ def parse_win(out: str) -> tuple[dict[str, str | None], set[str]]:
     part = "cfg"
     for raw in out.splitlines():
         line = raw.strip()
-        if line == "@@HOMES":
+        if "@@HOMES" in line:  # normally on its own line; tolerate it glued to the last line of domains.cfg
+            before = line.split("@@HOMES", 1)[0].strip()
+            if before and part == "cfg" and not before.startswith("#"):
+                cols = before.split()
+                domains[cols[0]] = cols[5] if len(cols) >= 6 else None
             part = "homes"
             continue
         if not line:
@@ -314,8 +325,8 @@ def check_target(cfg: Config, t: Target, avail: dict[str, Available], run: Runne
             elif err:
                 rep.lines.append(Line(UNKNOWN, a.item, a.describe(), "", f"cannot read {h}: {err}"))
             elif h not in homes or homes[h].error:
-                why = homes[h].error if h in homes else "no output"
-                rep.lines.append(Line(UNKNOWN, a.item, a.describe(), "", f"opatch in {h}: {why}"))
+                why = homes[h].error if h in homes else f"no output from opatch in {h}"
+                rep.lines.append(Line(UNKNOWN, a.item, a.describe(), "", why))
             else:
                 ln = compare_db(a, homes[h])
                 if len(homes_needed) > 1:
@@ -381,11 +392,16 @@ def report(results: list[HostReport]) -> tuple[str, str]:
         out.append(r.host + (f": {r.to_apply} to apply" if r.to_apply else ""))
         if r.error:
             out.append(f"  {r.error}")
+        # the same reason on several unreadable lines (e.g. a wrong Oracle home) is said once
+        notes = [ln.note for ln in r.lines if ln.state == UNKNOWN]
+        shared = notes[0] if len(notes) > 1 and len(set(notes)) == 1 else None
+        if shared:
+            out.append(f"  cannot read: {shared}")
         for ln in sorted(r.lines, key=lambda ln: (ORDER.get(ln.state, 9), APPLY_ORDER.get(ln.selector, 5), ln.item)):
             s = f"  {ln.state:<12}{ln.item}: {ln.available}"
             if ln.installed:
                 s += f"; installed: {ln.installed}"
-            if ln.note:
+            if ln.note and not (shared and ln.state == UNKNOWN):
                 s += f" ({ln.note})"
             out.append(s)
         out.append("")

@@ -137,6 +137,30 @@ def test_parse_db_and_win():
     assert ps_homes == {"8.62.14", "8.62.15", "8.62.16"}
 
 
+def test_marker_glued_to_last_line():
+    # domains.cfg without a final line break: `type` leaves the marker on its last line
+    out = "# cfg\nCSDEV CSDEV CSDEV csdev Y 8.61.23\nCSTST CSTST CSTST cstst Y 8.61.21@@HOMES\nps_home8.61.21\nps_home8.61.23\n"
+    domains, homes = parse_win(out)
+    assert domains == {"CSDEV": "8.61.23", "CSTST": "8.61.21"}
+    assert homes == {"8.61.21", "8.61.23"}
+
+
+def test_wrong_oracle_home_said_once(cfg):
+    out = f"@@HOME {H19}\nbash: {H19}/OPatch/opatch: No such file or directory\n@@OPATCH\nbash: {H19}/OPatch/opatch: No such file or directory\n"
+    subject, body = report(pending(cfg, {"psfn-prd-db"}, run=Fake({"psfn-prd-db": (0, out)})))
+    assert body.count("not found; check oracle_homes against /etc/oratab") == 1
+    assert "cannot read:" in body
+
+
+def test_base_release_home(cfg):
+    out = (f"@@HOME {H19}\nThere are no Interim patches installed in this Oracle Home \"{H19}\".\n\nOPatch succeeded.\n"
+           "@@OPATCH\nOPatch Version: 12.2.0.1.55\n\nOPatch succeeded.\n")
+    rep = pending(cfg, {"psfn-prd-db"}, run=Fake({"psfn-prd-db": (0, out)}))[0]
+    lines = by_item(rep)
+    assert lines["db19-ru"].state == APPLY and lines["db19-ru"].installed == "no patches installed (base release)"
+    assert lines["db19-opatch"].state == OK
+
+
 def test_database_server(cfg):
     fake = Fake({"psfn-prd-db": (0, LSPATCHES_19.format(h=H19))})
     rep = pending(cfg, {"psfn-prd-db"}, run=fake)[0]
@@ -175,7 +199,7 @@ def test_opatch_error_in_one_home(cfg):
     out = f"@@HOME {H19}\nbash: {H19}/OPatch/opatch: No such file or directory\n@@OPATCH\nbash: no such file\n"
     rep = pending(cfg, {"psfn-prd-db"}, run=Fake({"psfn-prd-db": (0, out)}))[0]
     assert {ln.state for ln in rep.lines} == {UNKNOWN}
-    assert "No such file" in rep.lines[0].note
+    assert "OPatch/opatch not found" in rep.lines[0].note
 
 
 def test_peopletools_per_domain(cfg):
