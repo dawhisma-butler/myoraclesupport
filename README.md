@@ -220,6 +220,27 @@ What it reads, per server in `distribute.targets` (nothing is changed on the ser
 
 Exit 0 when the report was produced, 1 when a server could not be checked at all, 6 when the email failed.
 
+## Applying database patches (out-of-place, in progress)
+
+`deploy/oop_patch.sh` patches an Oracle Database home (19c or 21c) **out of place**: it builds a new, patched
+home next to the current one while the database keeps running, so the outage is only the switch to the new
+home. It runs on the database server as `oracle`, copied to `/opt/data/patch/`. For now it is run by hand;
+opatchbot will copy and drive it later.
+
+| Phase | Outage | What it does |
+|---|---|---|
+| `check` | no | Reads only: database and PDBs, recovery area, listener, files that name the current home, one-off patches and Database Gateways that would not carry over, staged zips (tested with `unzip -t`), disk space. Exit 0 = ready, 1 = blocked. |
+| `prepare` | no | Builds `$ORACLE_BASE/product/<RU version>` (e.g. `19.33.0.0`) from the base software zip with the newest OPatch, `-applyRU` and `-applyOneOffs` (OJVM, JDK, other one-offs). Stops before `root.sh`. |
+| `switch` | yes | Not written yet: restore point, stop, move spfile/password/network files, start from the new home, open PDBs, datapatch, utlrp, checks. |
+
+```bash
+/opt/data/patch/oop_patch.sh check --sid ihdcdb19 --patches /opt/data/patch/Dec26 \
+    --base-zip /opt/data/download/LINUX.X64_193000_db_home.zip
+```
+
+`prepare` takes the same arguments. Only zips for the home's release are used (`_190000_` for 19c). Unzipped
+patches and logs go to `<patches>/oop-work/`. After `prepare`, run the printed `root.sh` once as root.
+
 ## Out-of-band patches
 
 Oracle also releases fixes between the scheduled cycles: Security Alerts for flaws too critical to wait, and
