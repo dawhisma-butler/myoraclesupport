@@ -5,8 +5,11 @@
 # Runs on the database server as the home's owner (oracle). opatchbot will copy
 # it there and run its phases over ssh; until then a DBA runs them by hand.
 #
-#   oop_patch.sh check   --sid SID --patches DIR --base-zip ZIP [--new-home DIR]
-#   oop_patch.sh prepare --sid SID --patches DIR --base-zip ZIP [--new-home DIR]
+#   oop_patch.sh check    --sid SID --patches DIR --base-zip ZIP [--new-home DIR]
+#   oop_patch.sh prepare  --sid SID --patches DIR --base-zip ZIP [--new-home DIR]
+#   oop_patch.sh switch   --sid SID
+#   oop_patch.sh rollback --sid SID
+#   oop_patch.sh finish   --sid SID
 #
 # check    reads only: the database, its home, the listener, the recovery area,
 #          the staged patches and disk space. Exit 0 = ready, 1 = a blocking
@@ -15,6 +18,17 @@
 #          base software (--base-zip), the newest OPatch, the Release Update
 #          (-applyRU) and OJVM, JDK and any one-off patches (-applyOneOffs).
 #          It stops before root.sh, which must be run once as root.
+# switch   THE OUTAGE: stops the listener(s) and the database in the current
+#          home, copies the spfile, password file and network files (with the
+#          home path changed) to the new home, updates oratab, starts the
+#          listener(s) and the database from the new home, creates a guaranteed
+#          restore point while mounted, opens all PDBs, runs datapatch and
+#          utlrp, then checks every container. The old home is not changed.
+# rollback goes back after a switch: stops the database in the new home, puts
+#          oratab back, flashes back to the restore point in the old home and
+#          opens it with resetlogs. Every change made since the switch is lost.
+# finish   accepts the patch: drops the restore point (its flashback logs fill
+#          the recovery area otherwise). The old home is kept until removed.
 #
 # --patches is the cycle folder opatchbot distributed, e.g. /opt/data/patch/Dec26,
 # with one sub-folder per item: <x>-opatch, <x>-ru, <x>-ojvm, <x>-jdk, and any
@@ -38,8 +52,11 @@ block() { printf '  BLOCK  %s\n' "$*"; BLOCKS=$((BLOCKS + 1)); }
 die()   { printf '%s: %s\n' "$PROG" "$*" >&2; exit 1; }
 usage() {
   cat >&2 <<EOF
-usage: $PROG check   --sid SID --patches DIR --base-zip ZIP [--new-home DIR] [--edition EE|SE2]
-       $PROG prepare --sid SID --patches DIR --base-zip ZIP [--new-home DIR] [--edition EE|SE2]
+usage: $PROG check    --sid SID --patches DIR --base-zip ZIP [--new-home DIR] [--edition EE|SE2]
+       $PROG prepare  --sid SID --patches DIR --base-zip ZIP [--new-home DIR] [--edition EE|SE2]
+       $PROG switch   --sid SID
+       $PROG rollback --sid SID
+       $PROG finish   --sid SID
 EOF
   exit 2
 }
@@ -60,8 +77,11 @@ while [ $# -gt 0 ]; do
     *) printf '%s: unknown argument %s\n' "$PROG" "$1" >&2; usage ;;
   esac
 done
-case "$PHASE" in check|prepare) ;; *) usage ;; esac
-[ -n "$SID" ] && [ -n "$PATCHES" ] && [ -n "$BASE_ZIP" ] || usage
+case "$PHASE" in
+  check|prepare) [ -n "$SID" ] && [ -n "$PATCHES" ] && [ -n "$BASE_ZIP" ] || usage ;;
+  switch|rollback|finish) [ -n "$SID" ] || usage ;;
+  *) usage ;;
+esac
 [ "$(id -u)" -ne 0 ] || die "run as the Oracle home owner (oracle), not root"
 
 ORATAB=${ORATAB:-/etc/oratab}
@@ -76,15 +96,67 @@ patch_no() { basename "$1" | sed -n 's/^p\([0-9][0-9]*\)_.*/\1/p'; }
 # Zips for this release in one item folder (none, one or several)
 zips_in() { ls "$1"/p*_"${REL_CODE}"_*.zip 2>/dev/null; }
 
-# Run SQL as sysdba against $SID with the current home; prints rows only.
+# Run SQL as sysdba against $SID with $SQL_HOME (default: the current home); prints rows only.
 sql() {
-  ORACLE_HOME=$OLD_HOME ORACLE_SID=$SID "$OLD_HOME/bin/sqlplus" -s -L / as sysdba <<EOF
+  local h=${SQL_HOME:-$OLD_HOME}
+  ORACLE_HOME=$h ORACLE_SID=$SID "$h/bin/sqlplus" -s -L / as sysdba <<EOF
 set heading off feedback off pagesize 0 linesize 400 trimspool on verify off echo off
 whenever sqlerror exit 1
 $1
 exit
 EOF
 }
+
+# Run statements as sysdba with a given home, showing their output; fails on any ORA-/SP2- error.
+sysdba() {
+  ORACLE_HOME=$1 ORACLE_SID=$SID "$1/bin/sqlplus" -s -L / as sysdba 2>&1 <<EOF
+whenever sqlerror exit 1
+$2
+exit
+EOF
+}
+act() {
+  local h=$1 out rc
+  out=$(sysdba "$h" "$2")
+  rc=$?
+  printf '%s\n' "$out" | grep -v '^ *$' | sed 's/^/    /'
+  [ $rc -eq 0 ] || return 1
+  printf '%s\n' "$out" | grep -qE '(ORA|SP2)-[0-9]' && return 1
+  return 0
+}
+
+# OPEN, MOUNTED or STARTED; empty when the instance is down
+db_status() { SQL_HOME=$1 sql "select status from v\$instance;" 2>/dev/null | grep -E '^(OPEN|MOUNTED|STARTED)$' | head -1; }
+
+# Listeners running from a home (OOP_LISTENERS=A,B overrides, e.g. when one is down)
+listeners_of() {
+  if [ -n "${OOP_LISTENERS:-}" ]; then printf '%s\n' "$OOP_LISTENERS" | tr ',' ' '; return; fi
+  ps -eo args | awk -v h="$1/bin/tnslsnr" '$1 == h {print $2}' | sort -u | xargs
+}
+lsnr() { ORACLE_HOME=$1 TNS_ADMIN=${TNS_ADMIN:-$1/network/admin} "$1/bin/lsnrctl" "$2" "$3" | sed 's/^/    /'; }
+
+# root.sh makes bin/oradism owned by root
+root_done() { [ "$(ls -ln "$1/bin/oradism" 2>/dev/null | awk '{print $3}')" = "${OOP_ROOT_UID:-0}" ]; }
+
+# Change this SID's home in oratab (keeps the file's owner and mode)
+set_oratab() {
+  local tmp="$LOGS/oratab.new.$$"
+  awk -F: -v OFS=: -v s="$SID" -v from="$1" -v to="$2" '$1 == s && $2 == from {$2 = to} {print}' "$ORATAB" > "$tmp" \
+    && cat "$tmp" > "$ORATAB" && rm -f "$tmp"
+}
+
+# Read a value from the state file a prepared home carries (.oop_patch)
+state_get() { sed -n "s/^$1=//p" "$STATE" | tail -1 | sed 's/ *$//'; }
+
+set_work() { WORK="$PATCHES/oop-work"; LOGS="$WORK/logs"; }
+
+start_log() {
+  mkdir -p "$LOGS" || die "cannot create $LOGS"
+  LOG="$LOGS/$1-$SID-$(date +%Y%m%d-%H%M%S).log"
+  exec > >(tee -a "$LOG") 2>&1
+}
+
+step() { say ""; say "== $(date '+%H:%M:%S') $*"; }
 
 # Free space in GB on the file system holding a path (its nearest existing parent)
 free_gb() {
@@ -111,8 +183,7 @@ facts() {
   REL_CODE="${MAJOR}0000"   # zip names: _190000_ for 19c, _210000_ for 21c
   INVENTORY=$(sed -n 's/^inventory_loc=//p' "$ORAINST" 2>/dev/null)
   INST_GROUP=$(sed -n 's/^inst_group=//p' "$ORAINST" 2>/dev/null)
-  WORK="$PATCHES/oop-work"
-  LOGS="$WORK/logs"
+  set_work
 }
 
 # OS groups the current home was linked with (the new home must use the same)
@@ -163,6 +234,9 @@ check() {
   say "Current home"
   ok "$SID runs from $OLD_HOME (release $MAJOR, ORACLE_BASE $ORACLE_BASE)"
   if pgrep -f "ora_pmon_${SID}( |\$)" >/dev/null 2>&1; then ok "$SID is running"; else block "$SID is not running (ora_pmon_$SID not found)"; fi
+  local others
+  others=$(awk -F: -v s="$SID" -v h="$OLD_HOME" '$1 !~ /^#/ && $1 != s && $2 == h {print $1}' "$ORATAB" | xargs)
+  [ -z "$others" ] || warn "other databases in $ORATAB use this home too: $others (switch each one; remove the old home only when none is left)"
 
   groups_of_home
   [ -n "$G_DBA" ] && ok "OS groups: dba=$G_DBA oper=${G_OPER:-none} backup=${G_BKP:-none} dg=${G_DGD:-none} km=${G_KMT:-none} rac=${G_RAC:-none}" \
@@ -236,7 +310,7 @@ EOF
   say ""
   say "Listener and files that name the current home"
   local lsn
-  lsn=$(ps -eo args | awk -v h="$OLD_HOME/bin/tnslsnr" '$1 == h {print $2}' | sort -u | xargs)
+  lsn=$(listeners_of "$OLD_HOME")
   [ -n "$lsn" ] && ok "listener(s) running from this home: $lsn" || warn "no listener runs from $OLD_HOME"
   local tns=${TNS_ADMIN:-$OLD_HOME/network/admin}
   ok "network files in $tns: $(ls "$tns" 2>/dev/null | grep -E '\.ora$' | xargs)"
@@ -393,11 +467,204 @@ EOF
   say "PREPARED. $SID still runs from $OLD_HOME; nothing has been stopped."
   say "Next, as root on $(hostname) (once):"
   say "  $NEW_HOME/root.sh"
-  say "Then the outage step (switch), which is not written yet."
+  say "Then the outage, when you are ready:"
+  say "  $0 switch --sid $SID"
+}
+
+# =============================================================================
+# switch (the outage)
+# =============================================================================
+switch() {
+  # the prepared home for this SID and its current home
+  local f
+  STATE=""
+  for f in "$ORACLE_BASE"/product/*/.oop_patch; do
+    [ -f "$f" ] && grep -qx "sid=$SID" "$f" && grep -qx "old_home=$OLD_HOME" "$f" && ! grep -q '^switched=' "$f" && STATE=$f
+  done
+  [ -n "$STATE" ] || die "no prepared home for $SID from $OLD_HOME under $ORACLE_BASE/product (run prepare first)"
+  NEW_HOME=$(dirname "$STATE")
+  PATCHES=$(state_get patches); set_work
+  local ru rp sqlpatches p
+  ru=$(state_get ru)
+  rp="OOP_BEFORE_$ru"
+  [ -x "$NEW_HOME/bin/oracle" ] || die "$NEW_HOME has no bin/oracle; prepare it again"
+  root_done "$NEW_HOME" || die "root.sh has not been run for $NEW_HOME. As root on $(hostname): $NEW_HOME/root.sh"
+  [ -w "$ORATAB" ] || die "$ORATAB is not writable by $(id -un)"
+  [ "$(db_status "$OLD_HOME")" = "OPEN" ] || die "$SID is not open from $OLD_HOME; nothing was changed"
+  # SQL patches datapatch must apply: those the new home holds SQL for
+  sqlpatches=""
+  for p in $ru $(state_get oneoffs); do [ -d "$NEW_HOME/sqlpatch/$p" ] && sqlpatches="$sqlpatches $p"; done
+
+  start_log switch
+  say "Switching $SID from $OLD_HOME to $NEW_HOME on $(hostname) (log: $LOG)"
+  local invalid_before lsn l
+  invalid_before=$(sql "select count(*) from cdb_objects where status <> 'VALID';" | xargs)
+  lsn=$(listeners_of "$OLD_HOME")
+  say "  invalid objects before: $invalid_before; listener(s): ${lsn:-none}; SQL patches:${sqlpatches:- none}"
+
+  step "OUTAGE STARTS: stop listener(s) and $SID in $OLD_HOME"
+  for l in $lsn; do lsnr "$OLD_HOME" stop "$l"; done
+  act "$OLD_HOME" "shutdown immediate" || die "shutdown failed. $SID is still in $OLD_HOME; start the listener(s) again with lsnrctl start"
+
+  step "copy configuration to $NEW_HOME"
+  for f in "spfile$SID.ora" "init$SID.ora" "orapw$SID"; do
+    [ -f "$OLD_HOME/dbs/$f" ] && cp -p "$OLD_HOME/dbs/$f" "$NEW_HOME/dbs/$f" && say "    dbs/$f"
+  done
+  if [ -n "${TNS_ADMIN:-}" ]; then
+    say "    TNS_ADMIN=$TNS_ADMIN is outside the home: network files not copied"
+  else
+    local esc
+    esc=$(printf '%s' "$OLD_HOME" | sed 's/[.[\*^$#]/\\&/g')
+    mkdir -p "$NEW_HOME/network/admin"
+    for f in "$OLD_HOME"/network/admin/*.ora; do
+      [ -f "$f" ] || continue
+      sed "s#$esc#$NEW_HOME#g" "$f" > "$NEW_HOME/network/admin/$(basename "$f")" && say "    network/admin/$(basename "$f") (home path changed)"
+    done
+  fi
+  cp -p "$ORATAB" "$LOGS/oratab.before-switch"
+  set_oratab "$OLD_HOME" "$NEW_HOME" || die "cannot update $ORATAB; $SID is down. To go back: $0 rollback --sid $SID"
+  printf 'switched=%s\ninvalid_before=%s\nlisteners=%s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$invalid_before" "$lsn" >> "$STATE"
+  say "    $ORATAB: $SID:$NEW_HOME"
+
+  local back="To go back to $OLD_HOME: $0 rollback --sid $SID"
+  step "start listener(s) and $SID (mount) from $NEW_HOME"
+  for l in $lsn; do lsnr "$NEW_HOME" start "$l"; done
+  act "$NEW_HOME" "startup mount" || die "startup mount from $NEW_HOME failed. $back"
+  step "guaranteed restore point $rp"
+  act "$NEW_HOME" "create restore point $rp guarantee flashback database;" || die "cannot create the restore point. $back"
+  printf 'restore_point=%s\n' "$rp" >> "$STATE"
+  step "open $SID and all PDBs"
+  act "$NEW_HOME" "alter database open;
+alter pluggable database all open;" || die "open failed. $back"
+
+  step "datapatch"
+  ( export ORACLE_HOME=$NEW_HOME ORACLE_SID=$SID; cd "$NEW_HOME/OPatch" && ./datapatch -verbose ) \
+    || die "datapatch failed (logs: $ORACLE_BASE/cfgtoollogs/sqlpatch). $SID is open from $NEW_HOME. Fix and run datapatch again, or: $0 rollback --sid $SID"
+  step "recompile invalid objects (utlrp, all containers)"
+  ( export ORACLE_HOME=$NEW_HOME ORACLE_SID=$SID
+    "$NEW_HOME/perl/bin/perl" "$NEW_HOME/rdbms/admin/catcon.pl" -n 1 -d "$NEW_HOME/rdbms/admin" -l "$LOGS" -b utlrp utlrp.sql ) \
+    || warn "utlrp reported errors (logs: $LOGS/utlrp*)"
+
+  step "verify"
+  SQL_HOME=$NEW_HOME
+  local problems=0 pdbs bad missing viol invalid_after
+  pdbs=$(sql "select name||' '||open_mode||' '||restricted from v\$pdbs where name <> 'PDB\$SEED' order by name;")
+  bad=$(printf '%s\n' "$pdbs" | awk 'NF && ($2" "$3 != "READ WRITE" || $4 != "NO") {print $1}' | xargs)
+  if [ -n "$bad" ]; then say "  PROBLEM PDBs not open read write or open restricted: $bad"; problems=$((problems + 1))
+  else say "  ok     PDBs open read write: $(printf '%s\n' "$pdbs" | awk 'NF {print $1}' | xargs)"; fi
+  for p in $sqlpatches; do
+    missing=$(sql "select c.name from v\$containers c where c.open_mode like 'READ%' and not exists (select 1 from cdb_registry_sqlpatch r where r.con_id = c.con_id and r.patch_id = $p and r.action = 'APPLY' and r.status = 'SUCCESS') order by c.name;" | xargs)
+    if [ -n "$missing" ]; then say "  PROBLEM patch $p is not SUCCESS in dba_registry_sqlpatch of: $missing"; problems=$((problems + 1))
+    else say "  ok     patch $p SUCCESS in every open container"; fi
+  done
+  viol=$(sql "select name||': '||message from pdb_plug_in_violations where status <> 'RESOLVED' and type = 'ERROR';")
+  if [ -n "$viol" ]; then say "  PROBLEM PDB plug-in violations:"; printf '%s\n' "$viol" | sed 's/^/           /'; problems=$((problems + 1))
+  else say "  ok     no unresolved PDB plug-in errors"; fi
+  invalid_after=$(sql "select count(*) from cdb_objects where status <> 'VALID';" | xargs)
+  if [ "${invalid_after:-0}" -gt "${invalid_before:-0}" ] 2>/dev/null; then
+    say "  WARN   invalid objects: $invalid_before before, $invalid_after now"
+  else
+    say "  ok     invalid objects: $invalid_before before, $invalid_after now"
+  fi
+  ORACLE_HOME=$NEW_HOME "$NEW_HOME/OPatch/opatch" lspatches | grep -E '^[0-9]+;' | sed 's/^/         /'
+
+  say ""
+  if [ "$problems" -gt 0 ]; then
+    say "SWITCHED WITH $problems PROBLEM(S): $SID is open from $NEW_HOME; restore point $rp is kept."
+    say "Fix them, or go back: $0 rollback --sid $SID"
+    exit 1
+  fi
+  say "SWITCHED: $SID is open from $NEW_HOME. OUTAGE ENDS (start dependent applications)."
+  say "Restore point $rp is kept. Test, then either:"
+  say "  accept:  $0 finish --sid $SID"
+  say "  go back: $0 rollback --sid $SID   (loses every change made since the switch)"
+}
+
+# State for rollback/finish: oratab now points at the new home, which carries .oop_patch
+switched_state() {
+  NEW_HOME=$OLD_HOME
+  STATE="$NEW_HOME/.oop_patch"
+  [ -f "$STATE" ] && grep -qx "sid=$SID" "$STATE" && grep -q '^switched=' "$STATE" \
+    || die "$SID (oratab: $NEW_HOME) has not been switched by $PROG"
+  grep -q '^finished=' "$STATE" && die "$SID was finished on $(state_get finished); its restore point is gone"
+  OLD_HOME=$(state_get old_home)
+  PATCHES=$(state_get patches); set_work
+  RP=$(state_get restore_point)
+}
+
+# =============================================================================
+# rollback
+# =============================================================================
+rollback() {
+  switched_state
+  [ -x "$OLD_HOME/bin/oracle" ] || die "the old home $OLD_HOME is gone; cannot roll back"
+  start_log rollback
+  say "Rolling $SID back from $NEW_HOME to $OLD_HOME on $(hostname) (log: $LOG)"
+  [ -n "$RP" ] && say "Flashback to restore point $RP discards every change made since $(state_get switched)."
+  local lsn l st
+  lsn=$(listeners_of "$NEW_HOME"); [ -n "$lsn" ] || lsn=$(state_get listeners)
+
+  step "stop listener(s) and $SID in $NEW_HOME"
+  for l in $(listeners_of "$NEW_HOME"); do lsnr "$NEW_HOME" stop "$l"; done
+  st=$(db_status "$NEW_HOME")
+  case "$st" in
+    OPEN) act "$NEW_HOME" "shutdown immediate" || die "shutdown from $NEW_HOME failed" ;;
+    MOUNTED|STARTED) act "$NEW_HOME" "shutdown abort" || die "shutdown from $NEW_HOME failed" ;;
+  esac
+  cp -p "$ORATAB" "$LOGS/oratab.before-rollback"
+  set_oratab "$NEW_HOME" "$OLD_HOME" || die "cannot update $ORATAB"
+  say "    $ORATAB: $SID:$OLD_HOME"
+
+  if [ -n "$RP" ]; then
+    step "flashback $SID to $RP in $OLD_HOME"
+    act "$OLD_HOME" "startup mount" || die "startup mount from $OLD_HOME failed"
+    act "$OLD_HOME" "flashback database to restore point $RP;" || die "flashback failed; $SID is mounted from $OLD_HOME"
+    act "$OLD_HOME" "alter database open resetlogs;
+alter pluggable database all open;" || die "open resetlogs failed; $SID is mounted from $OLD_HOME"
+    act "$OLD_HOME" "drop restore point $RP;" || warn "drop restore point $RP failed; drop it by hand"
+  else
+    step "start $SID from $OLD_HOME (no restore point was created, so datapatch never ran)"
+    act "$OLD_HOME" "startup
+alter pluggable database all open;" || die "startup from $OLD_HOME failed"
+  fi
+  step "start listener(s) from $OLD_HOME"
+  for l in $lsn; do lsnr "$OLD_HOME" start "$l"; done
+
+  # the new home is prepared again: switch can be retried
+  grep -vE '^(switched|invalid_before|listeners|restore_point)=' "$STATE" > "$STATE.tmp" && mv "$STATE.tmp" "$STATE"
+  printf 'rolled_back=%s\n' "$(date '+%Y-%m-%d %H:%M:%S')" >> "$STATE"
+  say ""
+  say "ROLLED BACK: $SID is open from $OLD_HOME. $NEW_HOME is untouched; switch again when ready."
+  if [ -n "$RP" ] && [ "$(SQL_HOME=$OLD_HOME sql "select log_mode from v\$database;" | xargs)" = "ARCHIVELOG" ]; then
+    say "ARCHIVELOG: open resetlogs started a new incarnation. Take a new RMAN backup now; older backups need the old incarnation to restore."
+  fi
+}
+
+# =============================================================================
+# finish
+# =============================================================================
+finish() {
+  switched_state
+  [ "$(db_status "$NEW_HOME")" = "OPEN" ] || die "$SID is not open from $NEW_HOME"
+  start_log finish
+  if [ -n "$RP" ]; then
+    step "drop restore point $RP"
+    act "$NEW_HOME" "drop restore point $RP;" || die "drop restore point $RP failed"
+  fi
+  printf 'finished=%s\n' "$(date '+%Y-%m-%d %H:%M:%S')" >> "$STATE"
+  say ""
+  say "FINISHED: $SID stays on $NEW_HOME; rollback is no longer possible."
+  local others
+  others=$(awk -F: -v h="$OLD_HOME" '$1 !~ /^#/ && $2 == h {print $1}' "$ORATAB" | xargs)
+  if [ -n "$others" ]; then say "The old home $OLD_HOME is still used by: $others"
+  else say "Nothing in $ORATAB uses $OLD_HOME now; remove it when you no longer want it: $OLD_HOME/deinstall/deinstall"; fi
 }
 
 facts
 case "$PHASE" in
   check) check; exit $? ;;
   prepare) prepare ;;
+  switch) switch ;;
+  rollback) rollback ;;
+  finish) finish ;;
 esac

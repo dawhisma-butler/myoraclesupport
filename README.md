@@ -220,26 +220,30 @@ What it reads, per server in `distribute.targets` (nothing is changed on the ser
 
 Exit 0 when the report was produced, 1 when a server could not be checked at all, 6 when the email failed.
 
-## Applying database patches (out-of-place, in progress)
+## Applying database patches (out-of-place)
 
 `deploy/oop_patch.sh` patches an Oracle Database home (19c or 21c) **out of place**: it builds a new, patched
 home next to the current one while the database keeps running, so the outage is only the switch to the new
-home. It runs on the database server as `oracle`, copied to `/opt/data/patch/`. For now it is run by hand;
-opatchbot will copy and drive it later.
+home. It runs on the database server as `oracle`, copied to `/opt/app/patch/` (code lives under `/opt/app`, data such as patches under `/opt/data`). For now it is run by hand;
+later, opatchbot will copy and drive it.
 
 | Phase | Outage | What it does |
 |---|---|---|
 | `check` | no | Reads only: database and PDBs, recovery area, listener, files that name the current home, one-off patches and Database Gateways that would not carry over, staged zips (tested with `unzip -t`), disk space. Exit 0 = ready, 1 = blocked. |
 | `prepare` | no | Builds `$ORACLE_BASE/product/<RU version>` (e.g. `19.33.0.0`) from the base software zip with the newest OPatch, `-applyRU` and `-applyOneOffs` (OJVM, JDK, other one-offs). Stops before `root.sh`. |
-| `switch` | yes | Not written yet: restore point, stop, move spfile/password/network files, start from the new home, open PDBs, datapatch, utlrp, checks. |
+| `switch` | yes | Stops the listener(s) and database in the old home; copies spfile, password file and `network/admin/*.ora` (home path changed) to the new home; updates oratab; starts from the new home; creates guaranteed restore point `OOP_BEFORE_<RU>` while mounted (works in noarchivelog); opens all PDBs; datapatch; utlrp; checks every container's `dba_registry_sqlpatch`, PDB open modes, plug-in violations and invalid objects. Needs `root.sh` done. |
+| `rollback` | yes | After a switch: stops the database in the new home, puts oratab back, flashes back to the restore point from the old home and opens with resetlogs (every change since the switch is lost). The new home stays prepared. |
+| `finish` | no | Accepts the patch: drops the restore point, whose flashback logs otherwise fill the recovery area. The old home is kept; remove it later with its `deinstall`. |
 
 ```bash
-/opt/data/patch/oop_patch.sh check --sid ihdcdb19 --patches /opt/data/patch/Dec26 \
+/opt/app/patch/oop_patch.sh check --sid ihdcdb19 --patches /opt/data/patch/Dec26 \
     --base-zip /opt/data/download/LINUX.X64_193000_db_home.zip
 ```
 
-`prepare` takes the same arguments. Only zips for the home's release are used (`_190000_` for 19c). Unzipped
-patches and logs go to `<patches>/oop-work/`. After `prepare`, run the printed `root.sh` once as root.
+`prepare` takes the same arguments; `switch`, `rollback` and `finish` take only `--sid` (they find the prepared
+home from its `.oop_patch` state file). Only zips for the home's release are used (`_190000_` for 19c). Unzipped
+patches and logs go to `<patches>/oop-work/`. After `prepare`, run the printed `root.sh` once as root. Stop the
+applications that use the database before `switch`; it shuts the database down with `shutdown immediate`.
 
 ## Out-of-band patches
 

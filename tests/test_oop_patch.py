@@ -37,12 +37,31 @@ LSPATCHES_OLD = """34765931;OJVM RELEASE UPDATE: 19.18.0.0.230117 (34765931)
 """
 FAKE_SQLPLUS = r"""
 q=$(cat)
+d=$FAKE_DB
+mkdir -p "$d"
+st=$(cat "$d/status" 2>/dev/null || echo OPEN)
+printf '%s: %s\n' "$ORACLE_HOME" "$(printf '%s' "$q" | grep -v -e '^set ' -e '^whenever' -e '^exit' | tr '\n' ' ')" >> "$d/sql.log"
+down() { echo "ORA-01034: ORACLE not available"; exit 1; }
 case "$q" in
-  *'from v$database'*) echo 'TSTCDB19|YES|NOARCHIVELOG|NO' ;;
+  *'shutdown immediate'*) [ "$st" = DOWN ] && down; echo DOWN > "$d/status"; echo "ORACLE instance shut down." ;;
+  *'shutdown abort'*) echo DOWN > "$d/status"; echo "ORACLE instance shut down." ;;
+  *'startup mount'*) if [ -n "${FAKE_FAIL_MOUNT:-}" ]; then echo "ORA-01078: failure in processing system parameters"; exit 0; fi
+                     echo MOUNTED > "$d/status"; echo "Database mounted." ;;
+  *startup*) echo OPEN > "$d/status"; echo "Database opened." ;;
+  *'create restore point'*) echo "$q" | grep -o 'OOP_BEFORE_[0-9]*' > "$d/rp"; echo "Restore point created." ;;
+  *'flashback database'*) echo "Flashback complete." ;;
+  *'drop restore point'*) rm -f "$d/rp"; echo "Restore point dropped." ;;
+  *'alter database open'*) echo OPEN > "$d/status"; echo "Database altered." ;;
+  *'v$instance'*) [ "$st" = DOWN ] && down; echo "$st" ;;
+  *cdb_registry_sqlpatch*) [ -n "${FAKE_SQLPATCH_MISSING:-}" ] && echo IHDEV ;;
+  *pdb_plug_in_violations*) ;;
+  *restricted*) printf 'IHDEV READ WRITE NO\nIHTST READ WRITE NO\n' ;;
+  *'select log_mode from v$database'*) echo "${FAKE_LOGMODE:-NOARCHIVELOG}" ;;
+  *'from v$database'*) echo "TSTCDB19|YES|${FAKE_LOGMODE:-NOARCHIVELOG}|NO" ;;
   *"name='db_recovery_file_dest'"*) echo "${FAKE_FRA-/fra}" ;;
   *'v$recovery_file_dest'*) echo 50 ;;
   *'v$pdbs'*) printf 'IHDEV READ WRITE\nIHTST MOUNTED\n' ;;
-  *cdb_objects*) echo 12 ;;
+  *cdb_objects*) echo "${FAKE_INVALID:-12}" ;;
 esac
 """
 
@@ -54,6 +73,8 @@ def env(tmp_path):
     exe(old / "bin" / "sqlplus", FAKE_SQLPLUS)
     exe(old / "bin" / "oraversion", "echo 19\n")
     exe(old / "bin" / "orabase", f"echo {base}\n")
+    exe(old / "bin" / "lsnrctl", 'echo "$ORACLE_HOME $*" >> "$FAKE_DB/lsnr.log"\n')
+    exe(old / "bin" / "oracle", "")
     exe(old / "OPatch" / "opatch", f"cat <<'EOF'\n{LSPATCHES_OLD}\nOPatch succeeded.\nEOF\n")
     (old / "rdbms" / "lib").mkdir(parents=True)
     (old / "rdbms" / "lib" / "config.c").write_text(
@@ -100,7 +121,7 @@ def env(tmp_path):
                          "exit ${FAKE_RC:-6}\n", 0o755)})
 
     pmon = subprocess.Popen([f"ora_pmon_{SID}", "300"], executable="/bin/sleep")
-    e = dict(os.environ, HOME=str(home), ORACLE_BASE=str(base), ORATAB=str(tmp_path / "oratab"),
+    e = dict(os.environ, HOME=str(home), FAKE_DB=str(tmp_path / "db"), ORACLE_BASE=str(base), ORATAB=str(tmp_path / "oratab"),
              ORAINST=str(tmp_path / "oraInst.loc"), OOP_MIN_HOME_GB="0", OOP_MIN_WORK_GB="0", PATH=os.environ["PATH"])
     e.pop("ORACLE_HOME", None); e.pop("TNS_ADMIN", None)
     yield {"env": e, "old": old, "base": base, "patches": patches, "base_zip": base_zip, "tmp": tmp_path}
@@ -183,3 +204,138 @@ def test_prepare_refuses_existing_home(env):
     r = run(env, "prepare")
     assert r.returncode == 1
     assert "already" in r.stdout + r.stderr
+
+
+# ---- switch / rollback / finish ---------------------------------------------------------------
+
+@pytest.fixture
+def prepared(env):
+    """A prepared new home (as prepare + root.sh leave it) and a listener running from the old home."""
+    old, new = env["old"], env["base"] / "product" / "19.33.0.0"
+    shutil.copytree(old / "bin", new / "bin")
+    exe(new / "bin" / "oradism", "")
+    exe(new / "OPatch" / "opatch", "echo '39915792;Database Release Update : 19.33.0.0.261020 (39915792)'\n")
+    exe(new / "OPatch" / "datapatch", 'echo "datapatch $ORACLE_HOME $ORACLE_SID $*" >> "$FAKE_DB/run.log"; exit ${FAKE_DATAPATCH_RC:-0}\n')
+    exe(new / "perl" / "bin" / "perl", 'echo "perl $*" >> "$FAKE_DB/run.log"\n')
+    (new / "dbs").mkdir()
+    for p in ("39915792", "39803650"):          # SQL patches; the JDK bundle has none
+        (new / "sqlpatch" / p).mkdir(parents=True)
+    (new / ".oop_patch").write_text(f"sid={SID}\nold_home={old}\nnew_home={new}\npatches={env['patches']}\n"
+                                    "ru=39915792\noneoffs=39803650 40192005 \nprepared=2026-12-21 14:00:00\n")
+    env["env"].update(OOP_ROOT_UID=str(os.getuid()), OOP_LISTENERS="LISTENER")
+    env["new"] = new
+    return env
+
+
+def phase(env, name, **overrides):
+    return subprocess.run(["bash", str(SCRIPT), name, "--sid", SID], capture_output=True, text=True,
+                          env=dict(env["env"], **overrides), timeout=60)
+
+
+def db(env, name):
+    p = env["tmp"] / "db" / name
+    return p.read_text() if p.exists() else ""
+
+
+def oratab_home(env):
+    return [l for l in (env["tmp"] / "oratab").read_text().splitlines() if l.startswith(SID)][0].split(":")[1]
+
+
+def test_switch(prepared):
+    env, old, new = prepared, prepared["old"], prepared["new"]
+    r = phase(env, "switch")
+    out = r.stdout + r.stderr
+    assert r.returncode == 0, out
+    assert oratab_home(env) == str(new)
+    assert (new / "dbs" / f"spfile{SID}.ora").exists() and (new / "dbs" / f"orapw{SID}").exists()
+    lsn = (new / "network" / "admin" / "listener.ora").read_text()
+    assert str(new) in lsn and str(old) not in lsn
+    sql = db(env, "sql.log").splitlines()
+    order = [next(i for i, l in enumerate(sql) if l.startswith(f"{home}: ") and stmt in l)
+             for home, stmt in [(old, "shutdown immediate"), (new, "startup mount"),
+                                (new, "create restore point OOP_BEFORE_39915792 guarantee flashback database"),
+                                (new, "alter database open")]]
+    assert order == sorted(order)
+    assert db(env, "lsnr.log").splitlines() == [f"{old} stop LISTENER", f"{new} start LISTENER"]
+    run = db(env, "run.log")
+    assert f"datapatch {new} {SID} -verbose" in run and "utlrp.sql" in run
+    assert "patch 39915792 SUCCESS" in out and "patch 39803650 SUCCESS" in out and "40192005 SUCCESS" not in out
+    assert "SWITCHED:" in out and "finish --sid" in out
+    state = (new / ".oop_patch").read_text()
+    assert "switched=" in state and "restore_point=OOP_BEFORE_39915792" in state
+    assert list((env["patches"] / "oop-work" / "logs").glob(f"switch-{SID}-*.log"))
+
+
+def test_switch_needs_root_sh(prepared):
+    r = phase(prepared, "switch", OOP_ROOT_UID="99999")
+    assert r.returncode == 1 and "root.sh has not been run" in r.stderr
+    assert oratab_home(prepared) == str(prepared["old"]) and db(prepared, "sql.log").count("shutdown") == 0
+
+
+def test_switch_needs_prepared_home(env):
+    r = phase(env, "switch")
+    assert r.returncode == 1 and "run prepare first" in r.stderr
+
+
+def test_switch_reports_unpatched_container(prepared):
+    r = phase(prepared, "switch", FAKE_SQLPATCH_MISSING="1")
+    assert r.returncode == 1
+    assert "PROBLEM patch 39915792 is not SUCCESS in dba_registry_sqlpatch of: IHDEV" in r.stdout
+    assert "rollback --sid" in r.stdout and db(prepared, "rp").strip() == "OOP_BEFORE_39915792"
+
+
+def test_datapatch_failure_then_rollback(prepared):
+    env, old, new = prepared, prepared["old"], prepared["new"]
+    r = phase(env, "switch", FAKE_DATAPATCH_RC="1")
+    assert r.returncode == 1 and "datapatch failed" in r.stdout + r.stderr
+    r = phase(env, "rollback")
+    out = r.stdout + r.stderr
+    assert r.returncode == 0, out
+    assert oratab_home(env) == str(old)
+    sql = db(env, "sql.log")
+    assert f"{old}: startup mount" in sql and f"{old}: flashback database to restore point OOP_BEFORE_39915792" in sql
+    assert f"{old}: alter database open resetlogs" in sql and db(env, "rp") == ""
+    assert db(env, "lsnr.log").splitlines()[-1] == f"{old} start LISTENER"
+    state = (new / ".oop_patch").read_text()
+    assert "switched=" not in state and "rolled_back=" in state
+    assert "ROLLED BACK" in out and "RMAN backup" not in out
+    r = phase(env, "switch")                     # the prepared home can be switched to again
+    assert r.returncode == 0, r.stdout + r.stderr
+
+
+def test_rollback_without_restore_point(prepared):
+    env, old = prepared, prepared["old"]
+    r = phase(env, "switch", FAKE_FAIL_MOUNT="1")
+    assert r.returncode == 1 and "startup mount" in r.stdout + r.stderr
+    r = phase(env, "rollback")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "flashback" not in db(env, "sql.log") and f"{old}: startup" in db(env, "sql.log")
+    assert oratab_home(env) == str(old)
+
+
+def test_finish(prepared):
+    env = prepared
+    assert phase(env, "switch").returncode == 0
+    r = phase(env, "finish")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert db(env, "rp") == "" and "FINISHED" in r.stdout and "deinstall" in r.stdout
+    assert "finished=" in (env["new"] / ".oop_patch").read_text()
+    r = phase(env, "rollback")
+    assert r.returncode == 1 and "was finished" in r.stderr
+
+
+def test_rollback_needs_switch(prepared):
+    r = phase(prepared, "rollback")
+    assert r.returncode == 1 and "has not been switched" in r.stderr
+
+
+def test_check_warns_shared_home(env):
+    with open(env["tmp"] / "oratab", "a") as f:
+        f.write(f"OTHERDB:{env['old']}:N\n")
+    assert "use this home too: OTHERDB" in run(env, "check").stdout
+
+
+def test_rollback_archivelog_asks_for_backup(prepared):
+    assert phase(prepared, "switch").returncode == 0
+    r = phase(prepared, "rollback", FAKE_LOGMODE="ARCHIVELOG")
+    assert r.returncode == 0 and "Take a new RMAN backup" in r.stdout
