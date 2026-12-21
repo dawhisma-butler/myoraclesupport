@@ -22,13 +22,16 @@
 #          home, copies the spfile, password file and network files (with the
 #          home path changed) to the new home, updates oratab, starts the
 #          listener(s) and the database from the new home, creates a guaranteed
-#          restore point while mounted, opens all PDBs, runs datapatch and
+#          restore point while mounted (ARCHIVELOG databases only; Oracle does
+#          not allow one in NOARCHIVELOG), opens all PDBs, runs datapatch and
 #          utlrp, then checks every container. The old home is not changed.
 # rollback goes back after a switch: stops the database in the new home, puts
-#          oratab back, flashes back to the restore point in the old home and
-#          opens it with resetlogs. Every change made since the switch is lost.
-# finish   accepts the patch: drops the restore point (its flashback logs fill
-#          the recovery area otherwise). The old home is kept until removed.
+#          oratab back and starts it from the old home. ARCHIVELOG: flashback to
+#          the restore point and open resetlogs (every change since the switch
+#          is lost). NOARCHIVELOG: datapatch from the old home removes the new
+#          patches' SQL changes; data is kept.
+# finish   accepts the patch: drops the restore point, if any (its flashback
+#          logs fill the recovery area otherwise). The old home is kept.
 #
 # --patches is the cycle folder opatchbot distributed, e.g. /opt/data/patch/Dec26,
 # with one sub-folder per item: <x>-opatch, <x>-ru, <x>-ojvm, <x>-jdk, and any
@@ -287,14 +290,16 @@ EOF
     ok "$name: cdb=$cdb, $logm, flashback $fb"
     local fra fra_free
     fra=$(sql "select value from v\$parameter where name='db_recovery_file_dest';" | xargs)
-    if [ -z "$fra" ]; then
+    if [ "$logm" = "NOARCHIVELOG" ]; then
+      ok "noarchivelog: no restore point (Oracle allows none); rollback runs datapatch from the old home and keeps the data"
+    elif [ -z "$fra" ]; then
       block "no fast recovery area (db_recovery_file_dest is empty); the guaranteed restore point needs one: alter system set db_recovery_file_dest_size=20G; alter system set db_recovery_file_dest='<dir>';"
     else
       fra_free=$(sql "select round((space_limit - space_used + space_reclaimable)/1073741824) from v\$recovery_file_dest;" | xargs)
       if [ "${fra_free:-0}" -ge 10 ] 2>/dev/null; then ok "recovery area $fra, ${fra_free} GB free"
       else warn "recovery area $fra has only ${fra_free:-?} GB free; flashback logs for the restore point need room (10 GB or more advised)"; fi
     fi
-    [ "$logm" = "NOARCHIVELOG" ] && ok "noarchivelog: the restore point will be created with the database mounted after a clean shutdown"
+    [ "$logm" = "ARCHIVELOG" ] && ok "archivelog: switch creates a guaranteed restore point; rollback flashes back to it"
     local pdbs closed
     pdbs=$(sql "select name||' '||open_mode from v\$pdbs where name <> 'PDB\$SEED' order by name;")
     ok "PDBs: $(printf '%s' "$pdbs" | tr '\n' ',' | sed 's/,$//; s/,/, /g')"
@@ -497,10 +502,14 @@ switch() {
 
   start_log switch
   say "Switching $SID from $OLD_HOME to $NEW_HOME on $(hostname) (log: $LOG)"
-  local invalid_before lsn l
+  local invalid_before lsn l logm
   invalid_before=$(sql "select count(*) from cdb_objects where status <> 'VALID';" | xargs)
+  logm=$(sql "select log_mode from v\$database;" | xargs)
+  [ "$logm" = "ARCHIVELOG" ] || rp=""
   lsn=$(listeners_of "$OLD_HOME")
   say "  invalid objects before: $invalid_before; listener(s): ${lsn:-none}; SQL patches:${sqlpatches:- none}"
+  if [ -n "$rp" ]; then say "  $logm: guaranteed restore point $rp before datapatch"
+  else say "  $logm: no restore point; rollback would run datapatch from $OLD_HOME (data kept)"; fi
 
   step "OUTAGE STARTS: stop listener(s) and $SID in $OLD_HOME"
   for l in $lsn; do lsnr "$OLD_HOME" stop "$l"; done
@@ -530,14 +539,17 @@ switch() {
   step "start listener(s) and $SID (mount) from $NEW_HOME"
   for l in $lsn; do lsnr "$NEW_HOME" start "$l"; done
   act "$NEW_HOME" "startup mount" || die "startup mount from $NEW_HOME failed. $back"
-  step "guaranteed restore point $rp"
-  act "$NEW_HOME" "create restore point $rp guarantee flashback database;" || die "cannot create the restore point. $back"
-  printf 'restore_point=%s\n' "$rp" >> "$STATE"
+  if [ -n "$rp" ]; then
+    step "guaranteed restore point $rp"
+    act "$NEW_HOME" "create restore point $rp guarantee flashback database;" || die "cannot create the restore point. $back"
+    printf 'restore_point=%s\n' "$rp" >> "$STATE"
+  fi
   step "open $SID and all PDBs"
   act "$NEW_HOME" "alter database open;
 alter pluggable database all open;" || die "open failed. $back"
 
   step "datapatch"
+  printf 'datapatch_started=%s\n' "$(date '+%Y-%m-%d %H:%M:%S')" >> "$STATE"
   ( export ORACLE_HOME=$NEW_HOME ORACLE_SID=$SID; cd "$NEW_HOME/OPatch" && ./datapatch -verbose ) \
     || die "datapatch failed (logs: $ORACLE_BASE/cfgtoollogs/sqlpatch). $SID is open from $NEW_HOME. Fix and run datapatch again, or: $0 rollback --sid $SID"
   step "recompile invalid objects (utlrp, all containers)"
@@ -570,14 +582,16 @@ alter pluggable database all open;" || die "open failed. $back"
 
   say ""
   if [ "$problems" -gt 0 ]; then
-    say "SWITCHED WITH $problems PROBLEM(S): $SID is open from $NEW_HOME; restore point $rp is kept."
+    say "SWITCHED WITH $problems PROBLEM(S): $SID is open from $NEW_HOME.${rp:+ Restore point $rp is kept.}"
     say "Fix them, or go back: $0 rollback --sid $SID"
     exit 1
   fi
   say "SWITCHED: $SID is open from $NEW_HOME. OUTAGE ENDS (start dependent applications)."
-  say "Restore point $rp is kept. Test, then either:"
+  [ -n "$rp" ] && say "Restore point $rp is kept."
+  say "Test, then either:"
   say "  accept:  $0 finish --sid $SID"
-  say "  go back: $0 rollback --sid $SID   (loses every change made since the switch)"
+  if [ -n "$rp" ]; then say "  go back: $0 rollback --sid $SID   (flashback: loses every change made since the switch)"
+  else say "  go back: $0 rollback --sid $SID   (datapatch from the old home; data kept)"; fi
 }
 
 # State for rollback/finish: oratab now points at the new home, which carries .oop_patch
@@ -586,7 +600,7 @@ switched_state() {
   STATE="$NEW_HOME/.oop_patch"
   [ -f "$STATE" ] && grep -qx "sid=$SID" "$STATE" && grep -q '^switched=' "$STATE" \
     || die "$SID (oratab: $NEW_HOME) has not been switched by $PROG"
-  grep -q '^finished=' "$STATE" && die "$SID was finished on $(state_get finished); its restore point is gone"
+  grep -q '^finished=' "$STATE" && die "$SID was finished on $(state_get finished); rollback is no longer offered"
   OLD_HOME=$(state_get old_home)
   PATCHES=$(state_get patches); set_work
   RP=$(state_get restore_point)
@@ -600,7 +614,10 @@ rollback() {
   [ -x "$OLD_HOME/bin/oracle" ] || die "the old home $OLD_HOME is gone; cannot roll back"
   start_log rollback
   say "Rolling $SID back from $NEW_HOME to $OLD_HOME on $(hostname) (log: $LOG)"
-  [ -n "$RP" ] && say "Flashback to restore point $RP discards every change made since $(state_get switched)."
+  local dp_ran
+  dp_ran=$(state_get datapatch_started)
+  if [ -n "$RP" ]; then say "Flashback to restore point $RP discards every change made since $(state_get switched)."
+  elif [ -n "$dp_ran" ]; then say "No restore point: datapatch from $OLD_HOME removes the new patches' SQL changes; data is kept."; fi
   local lsn l st
   lsn=$(listeners_of "$NEW_HOME"); [ -n "$lsn" ] || lsn=$(state_get listeners)
 
@@ -623,15 +640,26 @@ rollback() {
 alter pluggable database all open;" || die "open resetlogs failed; $SID is mounted from $OLD_HOME"
     act "$OLD_HOME" "drop restore point $RP;" || warn "drop restore point $RP failed; drop it by hand"
   else
-    step "start $SID from $OLD_HOME (no restore point was created, so datapatch never ran)"
+    step "start $SID and all PDBs from $OLD_HOME"
     act "$OLD_HOME" "startup
 alter pluggable database all open;" || die "startup from $OLD_HOME failed"
+    if [ -n "$dp_ran" ]; then
+      step "datapatch from $OLD_HOME (rolls back the SQL of patches the old home does not have)"
+      ( export ORACLE_HOME=$OLD_HOME ORACLE_SID=$SID; cd "$OLD_HOME/OPatch" && ./datapatch -verbose ) \
+        || die "datapatch from $OLD_HOME failed (logs: $ORACLE_BASE/cfgtoollogs/sqlpatch). $SID is open from $OLD_HOME; fix and run $OLD_HOME/OPatch/datapatch -verbose again"
+      step "recompile invalid objects (utlrp, all containers)"
+      ( export ORACLE_HOME=$OLD_HOME ORACLE_SID=$SID
+        "$OLD_HOME/perl/bin/perl" "$OLD_HOME/rdbms/admin/catcon.pl" -n 1 -d "$OLD_HOME/rdbms/admin" -l "$LOGS" -b utlrp utlrp.sql ) \
+        || warn "utlrp reported errors (logs: $LOGS/utlrp*)"
+    else
+      say "    datapatch never ran from $NEW_HOME: nothing to roll back in the database"
+    fi
   fi
   step "start listener(s) from $OLD_HOME"
   for l in $lsn; do lsnr "$OLD_HOME" start "$l"; done
 
   # the new home is prepared again: switch can be retried
-  grep -vE '^(switched|invalid_before|listeners|restore_point)=' "$STATE" > "$STATE.tmp" && mv "$STATE.tmp" "$STATE"
+  grep -vE '^(switched|invalid_before|listeners|restore_point|datapatch_started)=' "$STATE" > "$STATE.tmp" && mv "$STATE.tmp" "$STATE"
   printf 'rolled_back=%s\n' "$(date '+%Y-%m-%d %H:%M:%S')" >> "$STATE"
   say ""
   say "ROLLED BACK: $SID is open from $OLD_HOME. $NEW_HOME is untouched; switch again when ready."

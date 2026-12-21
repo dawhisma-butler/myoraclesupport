@@ -231,9 +231,9 @@ later, opatchbot will copy and drive it.
 |---|---|---|
 | `check` | no | Reads only: database and PDBs, recovery area, listener, files that name the current home, one-off patches and Database Gateways that would not carry over, staged zips (tested with `unzip -t`), disk space. Exit 0 = ready, 1 = blocked. |
 | `prepare` | no | Builds `$ORACLE_BASE/product/<RU version>` (e.g. `19.33.0.0`) from the base software zip with the newest OPatch, `-applyRU` and `-applyOneOffs` (OJVM, JDK, other one-offs). Stops before `root.sh`. |
-| `switch` | yes | Stops the listener(s) and database in the old home; copies spfile, password file and `network/admin/*.ora` (home path changed) to the new home; updates oratab; starts from the new home; creates guaranteed restore point `OOP_BEFORE_<RU>` while mounted (works in noarchivelog); opens all PDBs; datapatch; utlrp; checks every container's `dba_registry_sqlpatch`, PDB open modes, plug-in violations and invalid objects. Needs `root.sh` done. |
-| `rollback` | yes | After a switch: stops the database in the new home, puts oratab back, flashes back to the restore point from the old home and opens with resetlogs (every change since the switch is lost). The new home stays prepared. |
-| `finish` | no | Accepts the patch: drops the restore point, whose flashback logs otherwise fill the recovery area. The old home is kept; remove it later with its `deinstall`. |
+| `switch` | yes | Stops the listener(s) and database in the old home; copies spfile, password file and `network/admin/*.ora` (home path changed) to the new home; updates oratab; starts from the new home; creates guaranteed restore point `OOP_BEFORE_<RU>` while mounted (ARCHIVELOG only: Oracle allows none in NOARCHIVELOG, ORA-38785); opens all PDBs; datapatch; utlrp; checks every container's `dba_registry_sqlpatch`, PDB open modes, plug-in violations and invalid objects. Needs `root.sh` done. |
+| `rollback` | yes | After a switch: stops the database in the new home, puts oratab back and starts from the old home. ARCHIVELOG: flashback to the restore point and open resetlogs (every change since the switch is lost; take a new RMAN backup). NOARCHIVELOG: datapatch and utlrp from the old home remove the new patches' SQL changes; data is kept. The new home stays prepared. |
+| `finish` | no | Accepts the patch: drops the restore point, if any, whose flashback logs otherwise fill the recovery area. The old home is kept; remove it later with its `deinstall`. |
 
 ```bash
 /opt/app/patch/oop_patch.sh check --sid ihdcdb19 --patches /opt/data/patch/Dec26 \

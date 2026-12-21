@@ -75,6 +75,8 @@ def env(tmp_path):
     exe(old / "bin" / "orabase", f"echo {base}\n")
     exe(old / "bin" / "lsnrctl", 'echo "$ORACLE_HOME $*" >> "$FAKE_DB/lsnr.log"\n')
     exe(old / "bin" / "oracle", "")
+    exe(old / "OPatch" / "datapatch", 'echo "datapatch $ORACLE_HOME $ORACLE_SID $*" >> "$FAKE_DB/run.log"\n')
+    exe(old / "perl" / "bin" / "perl", 'echo "perl $*" >> "$FAKE_DB/run.log"\n')
     exe(old / "OPatch" / "opatch", f"cat <<'EOF'\n{LSPATCHES_OLD}\nOPatch succeeded.\nEOF\n")
     (old / "rdbms" / "lib").mkdir(parents=True)
     (old / "rdbms" / "lib" / "config.c").write_text(
@@ -143,7 +145,7 @@ def test_check_ready(env):
     assert "edition EE" in out and "dba=dba oper=oper backup=backupdba" in out
     assert "33333333;ONE-OFF FIX" in out.split("will NOT be in the new home")[1]       # one-off listed as a warning
     assert "Database Gateways installed into this home (dg4msql)" in out
-    assert "recovery area /fra, 50 GB free" in out
+    assert "noarchivelog: no restore point" in out
     assert "not open read write: IHTST" in out
     assert "invalid objects now, all containers: 12" in out
     assert "listener.ora" in out and ".bash_profile" in out
@@ -156,7 +158,7 @@ def test_check_ready(env):
 
 def test_check_blocks_without_recovery_area_and_base_zip(env):
     os.remove(env["base_zip"])
-    r = run(env, "check", FAKE_FRA="")
+    r = run(env, "check", FAKE_FRA="", FAKE_LOGMODE="ARCHIVELOG")
     assert r.returncode == 1
     assert "BLOCK  no fast recovery area" in r.stdout and "BLOCK  base software zip" in r.stdout
     assert "NOT READY: 2 blocking" in r.stdout
@@ -252,17 +254,17 @@ def test_switch(prepared):
     assert str(new) in lsn and str(old) not in lsn
     sql = db(env, "sql.log").splitlines()
     order = [next(i for i, l in enumerate(sql) if l.startswith(f"{home}: ") and stmt in l)
-             for home, stmt in [(old, "shutdown immediate"), (new, "startup mount"),
-                                (new, "create restore point OOP_BEFORE_39915792 guarantee flashback database"),
-                                (new, "alter database open")]]
+             for home, stmt in [(old, "shutdown immediate"), (new, "startup mount"), (new, "alter database open")]]
     assert order == sorted(order)
+    assert "restore point" not in db(env, "sql.log") and "no restore point" in out
     assert db(env, "lsnr.log").splitlines() == [f"{old} stop LISTENER", f"{new} start LISTENER"]
     run = db(env, "run.log")
     assert f"datapatch {new} {SID} -verbose" in run and "utlrp.sql" in run
     assert "patch 39915792 SUCCESS" in out and "patch 39803650 SUCCESS" in out and "40192005 SUCCESS" not in out
     assert "SWITCHED:" in out and "finish --sid" in out
     state = (new / ".oop_patch").read_text()
-    assert "switched=" in state and "restore_point=OOP_BEFORE_39915792" in state
+    assert "switched=" in state and "restore_point=" not in state and "datapatch_started=" in state
+    assert "datapatch from the old home; data kept" in out
     assert list((env["patches"] / "oop-work" / "logs").glob(f"switch-{SID}-*.log"))
 
 
@@ -278,13 +280,13 @@ def test_switch_needs_prepared_home(env):
 
 
 def test_switch_reports_unpatched_container(prepared):
-    r = phase(prepared, "switch", FAKE_SQLPATCH_MISSING="1")
+    r = phase(prepared, "switch", FAKE_SQLPATCH_MISSING="1", FAKE_LOGMODE="ARCHIVELOG")
     assert r.returncode == 1
     assert "PROBLEM patch 39915792 is not SUCCESS in dba_registry_sqlpatch of: IHDEV" in r.stdout
     assert "rollback --sid" in r.stdout and db(prepared, "rp").strip() == "OOP_BEFORE_39915792"
 
 
-def test_datapatch_failure_then_rollback(prepared):
+def test_noarchivelog_rollback_runs_datapatch_from_old_home(prepared):
     env, old, new = prepared, prepared["old"], prepared["new"]
     r = phase(env, "switch", FAKE_DATAPATCH_RC="1")
     assert r.returncode == 1 and "datapatch failed" in r.stdout + r.stderr
@@ -292,30 +294,52 @@ def test_datapatch_failure_then_rollback(prepared):
     out = r.stdout + r.stderr
     assert r.returncode == 0, out
     assert oratab_home(env) == str(old)
-    sql = db(env, "sql.log")
-    assert f"{old}: startup mount" in sql and f"{old}: flashback database to restore point OOP_BEFORE_39915792" in sql
-    assert f"{old}: alter database open resetlogs" in sql and db(env, "rp") == ""
+    assert "flashback" not in db(env, "sql.log") and f"{old}: startup alter pluggable database all open" in db(env, "sql.log")
+    assert db(env, "run.log").splitlines()[-2:][0] == f"datapatch {old} {SID} -verbose"   # then utlrp from the old home
+    assert f"{old}/rdbms/admin" in db(env, "run.log").splitlines()[-1]
     assert db(env, "lsnr.log").splitlines()[-1] == f"{old} start LISTENER"
     state = (new / ".oop_patch").read_text()
-    assert "switched=" not in state and "rolled_back=" in state
-    assert "ROLLED BACK" in out and "RMAN backup" not in out
+    assert "switched=" not in state and "datapatch_started=" not in state and "rolled_back=" in state
+    assert "data is kept" in out and "ROLLED BACK" in out and "RMAN" not in out
     r = phase(env, "switch")                     # the prepared home can be switched to again
     assert r.returncode == 0, r.stdout + r.stderr
 
 
+def test_archivelog_switch_and_flashback_rollback(prepared):
+    env, old, new = prepared, prepared["old"], prepared["new"]
+    r = phase(env, "switch", FAKE_LOGMODE="ARCHIVELOG")
+    assert r.returncode == 0, r.stdout + r.stderr
+    sql = db(env, "sql.log").splitlines()
+    order = [next(i for i, l in enumerate(sql) if l.startswith(f"{home}: ") and stmt in l)
+             for home, stmt in [(new, "startup mount"),
+                                (new, "create restore point OOP_BEFORE_39915792 guarantee flashback database"),
+                                (new, "alter database open")]]
+    assert order == sorted(order)
+    assert "restore_point=OOP_BEFORE_39915792" in (new / ".oop_patch").read_text()
+    r = phase(env, "rollback", FAKE_LOGMODE="ARCHIVELOG")
+    out = r.stdout + r.stderr
+    assert r.returncode == 0, out
+    sql = db(env, "sql.log")
+    assert f"{old}: flashback database to restore point OOP_BEFORE_39915792" in sql
+    assert f"{old}: alter database open resetlogs" in sql and db(env, "rp") == ""
+    assert f"datapatch {old}" not in db(env, "run.log")
+    assert "Take a new RMAN backup" in out
+
+
 def test_rollback_without_restore_point(prepared):
     env, old = prepared, prepared["old"]
-    r = phase(env, "switch", FAKE_FAIL_MOUNT="1")
+    r = phase(env, "switch", FAKE_FAIL_MOUNT="1", FAKE_LOGMODE="ARCHIVELOG")
     assert r.returncode == 1 and "startup mount" in r.stdout + r.stderr
-    r = phase(env, "rollback")
+    r = phase(env, "rollback", FAKE_LOGMODE="ARCHIVELOG")
     assert r.returncode == 0, r.stdout + r.stderr
     assert "flashback" not in db(env, "sql.log") and f"{old}: startup" in db(env, "sql.log")
+    assert f"datapatch {old}" not in db(env, "run.log") and "nothing to roll back" in r.stdout
     assert oratab_home(env) == str(old)
 
 
 def test_finish(prepared):
     env = prepared
-    assert phase(env, "switch").returncode == 0
+    assert phase(env, "switch", FAKE_LOGMODE="ARCHIVELOG").returncode == 0
     r = phase(env, "finish")
     assert r.returncode == 0, r.stdout + r.stderr
     assert db(env, "rp") == "" and "FINISHED" in r.stdout and "deinstall" in r.stdout
@@ -333,9 +357,3 @@ def test_check_warns_shared_home(env):
     with open(env["tmp"] / "oratab", "a") as f:
         f.write(f"OTHERDB:{env['old']}:N\n")
     assert "use this home too: OTHERDB" in run(env, "check").stdout
-
-
-def test_rollback_archivelog_asks_for_backup(prepared):
-    assert phase(prepared, "switch").returncode == 0
-    r = phase(prepared, "rollback", FAKE_LOGMODE="ARCHIVELOG")
-    assert r.returncode == 0 and "Take a new RMAN backup" in r.stdout
